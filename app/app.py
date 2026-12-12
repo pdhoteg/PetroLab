@@ -22,6 +22,7 @@ from petrolab import Well  # noqa: E402
 from petrolab import core as corelib  # noqa: E402
 from petrolab.modules import archie, pay, porosity, survey, vsh, water  # noqa: E402
 from petrolab.modules import flow_units as fu  # noqa: E402
+from petrolab.modules import micp  # noqa: E402
 from petrolab.modules import multimineral as mm  # noqa: E402
 from petrolab.modules import permeability as perm  # noqa: E402
 from petrolab.plots import crossplot, log_plot  # noqa: E402
@@ -33,9 +34,10 @@ if "_flash" in st.session_state:          # message from a save in the previous 
 
 # ----- well state --------------------------------------------------------------
 def load_sample() -> tuple[Well, pd.DataFrame]:
-    from make_synthetic import build, build_core
+    from make_synthetic import build, build_core, build_micp
     well, srv = build()
     well.core = build_core()
+    well.micp = build_micp()
     return well, srv
 
 
@@ -131,6 +133,17 @@ with st.sidebar:
         if well.core is not None:
             st.caption(f"Core: {len(well.core)} plugs, "
                        f"{well.core['DEPTH'].min():.1f}–{well.core['DEPTH'].max():.1f} {well.depth_unit}")
+        micp_up = st.file_uploader("MICP CSV (sample, Pc psi, SHg; depth, φ, k)",
+                                   type=["csv"], key="micp_up")
+        if micp_up is not None and st.session_state.get("micp_name") != micp_up.name:
+            try:
+                well.micp = micp.normalise(pd.read_csv(micp_up))
+                st.session_state["micp_name"] = micp_up.name
+                st.session_state.pop("micp_closure", None)
+            except ValueError as e:
+                st.error(str(e))
+        if well.micp is not None:
+            st.caption(f"MICP: {well.micp['SAMPLE'].nunique()} samples")
         st.markdown("**Curves**")
         inv = pd.DataFrame([{"Curve": c.mnemonic, "Unit": c.unit, "From": c.source}
                             for c in well.curves.values()])
@@ -149,7 +162,8 @@ top, base = st.session_state.get("zone", (None, None))
 zmask = well.interval(top, base)
 
 tabs = st.tabs(["Logs", "Shale volume", "Density porosity", "Formation water",
-                "Archie Sw", "Multimineral", "Permeability", "Flow units", "Pay summary", "Trajectory"])
+                "Archie Sw", "Multimineral", "Permeability", "Flow units", "MICP & Sw-height",
+                "Pay summary", "Trajectory"])
 
 # ----- Logs ----------------------------------------------------------------------
 with tabs[0]:
@@ -811,8 +825,311 @@ with tabs[7]:
                     "Storage %": "{:.1f}", "Flow capacity %": "{:.1f}", "Speed": "{:.2f}"}),
                     hide_index=True, use_container_width=True, height=460)
 
-# ----- Pay summary -----------------------------------------------------------------
+# ----- MICP and saturation-height --------------------------------------------------
 with tabs[8]:
+    st.subheader("MICP and saturation-height")
+    mdat = well.micp
+    if mdat is None or not len(mdat):
+        st.info("Load an MICP table in the sidebar (columns SAMPLE, PC in psi air–mercury, "
+                "SHG as fraction or % of pore volume; DEPTH, PHI and K for saturation-height). "
+                "The sample well comes with one.")
+    else:
+        names = list(dict.fromkeys(mdat["SAMPLE"]))
+        auto = {n: micp.pick_closure(g["PC"], g["SHG"]) for n, g in mdat.groupby("SAMPLE")}
+        closures = st.session_state.setdefault("micp_closure", {})
+        closures = {n: closures.get(n, auto[n]) for n in names}
+        has_kphi = {"K", "PHI"} <= set(mdat.columns)
+
+        left, right = st.columns([1, 2.6])
+        with left:
+            st.markdown("**Lab curves**")
+            sel = st.selectbox("Sample", names, key="micp_sel")
+            n_sys = st.radio("Pore systems", [1, 2], horizontal=True, key="micp_nsys")
+            closures[sel] = st.number_input(
+                "Closure pressure for this sample (psi)", value=float(closures[sel]),
+                min_value=0.0, format="%.2f", key=f"micp_cl_{sel}",
+                help="Intrusion below this pressure fills surface roughness, not pores, and is "
+                     "removed. The default is picked where the curve starts to climb.")
+            st.session_state["micp_closure"][sel] = closures[sel]
+            st.markdown("**Reservoir conditions**")
+            sysname = st.selectbox("Fluid system", ["Oil–water (reservoir)", "Gas–water (reservoir)"],
+                                   key="micp_sys")
+            c1, c2 = st.columns(2)
+            ift = c1.number_input("σ (dyn/cm)", value=micp.SYSTEMS[sysname][0], key=f"micp_ift_{sysname}")
+            ang = c2.number_input("θ (deg)", value=micp.SYSTEMS[sysname][1], key=f"micp_ang_{sysname}")
+            rho_w = c1.number_input("Water (g/cc)", value=1.05, step=0.01, key="micp_rw")
+            rho_h = c2.number_input("Oil (g/cc)" if sysname.startswith("Oil") else "Gas (g/cc)",
+                                    value=0.80 if sysname.startswith("Oil") else 0.20, step=0.01,
+                                    key=f"micp_rh_{sysname}")
+            drho = rho_w - rho_h
+            res_sys = (ift, ang)
+            sc_res = micp.sigma_cos(ift, ang)
+            sc_lab = micp.sigma_cos(*micp.HG)
+            if drho <= 0:
+                st.error("Water must be denser than the hydrocarbon; using Δρ = 0.01.")
+                drho = 0.01
+            st.caption(f"Δρ = {drho:.2f} g/cc. Lab Pc × {sc_res / sc_lab:.4f} = reservoir Pc; "
+                       f"1 psi reservoir Pc = {micp.height(1.0, drho):.2f} m above the free-water level.")
+
+        summ = micp.summarise(mdat, n_sys, closures)
+        g = mdat[mdat["SAMPLE"] == sel]
+        pcc, shc = micp.closure_correct(g["PC"], g["SHG"], closures[sel])
+        row = summ.set_index("SAMPLE").loc[sel]
+        with right:
+            c1, c2 = st.columns([1.3, 1])
+            fig = go.Figure()
+            for n in names:
+                if n == sel:
+                    continue
+                gg = mdat[mdat["SAMPLE"] == n]
+                p_, s_ = micp.closure_correct(gg["PC"], gg["SHG"], closures[n])
+                fig.add_trace(go.Scatter(x=s_, y=p_, mode="lines", line=dict(color="#c8c8c8", width=1),
+                                         showlegend=False, hoverinfo="skip"))
+            fig.add_trace(go.Scatter(x=g["SHG"], y=g["PC"], mode="markers", name="Raw",
+                                     marker=dict(size=5, color="white", line=dict(color="#888", width=1))))
+            fig.add_trace(go.Scatter(x=shc, y=pcc, mode="markers", name="Closure corrected",
+                                     marker=dict(size=6, color="#2a6f97")))
+            phi_s = float(row["PHI"]) if np.isfinite(row.get("PHI", np.nan)) else 1.0
+            if np.isfinite(row.get("PD", np.nan)):
+                grid = np.logspace(np.log10(max(pcc.min(), 1e-3)), np.log10(pcc.max()), 200)
+                params = micp.fit_thomeer(pcc, shc * phi_s, n_sys)["systems"]
+                fig.add_trace(go.Scatter(x=micp.thomeer_multi(grid, params) / phi_s, y=grid,
+                                         mode="lines", name="Thomeer fit",
+                                         line=dict(color="#c44536", width=2)))
+                for i, (pdv, _, _) in enumerate(params):
+                    fig.add_hline(y=pdv, line_dash="dot", line_color="#c44536",
+                                  annotation_text=f"Pd{i + 1 if n_sys > 1 else ''} {pdv:.1f} psi",
+                                  annotation_position="bottom right")
+            fig.add_hline(y=closures[sel], line_dash="dash", line_color="#888",
+                          annotation_text="closure", annotation_position="top left")
+            ylo, yhi = float(np.log10(g["PC"].min())), float(np.log10(g["PC"].max()))
+            fig.update_yaxes(type="log", title="Pc air–mercury (psi)", range=[ylo, yhi], dtick=1)
+            # Right axis: the same pressures as height above the free-water level.
+            fac = (sc_res / sc_lab) / (micp.PSI_PER_M_PER_GCC * drho)
+            fig.update_layout(yaxis2=dict(type="log", overlaying="y", side="right",
+                                          range=[ylo + np.log10(fac), yhi + np.log10(fac)],
+                                          title="Height above FWL (m)", showgrid=False,
+                                          dtick=1))
+            fig.add_trace(go.Scatter(x=[None], y=[None], yaxis="y2", showlegend=False))
+            fig.update_xaxes(range=[0, 1], title="Mercury saturation (fraction of pore volume)")
+            fig.update_layout(height=460, plot_bgcolor="white", margin=dict(t=30),
+                              title=f"{sel}: capillary pressure", legend=dict(x=0.02, y=0.98))
+            c1.plotly_chart(fig, use_container_width=True)
+
+            dist = micp.throat_distribution(pcc, shc)
+            fd = go.Figure()
+            fd.add_trace(go.Bar(x=dist["R"], y=dist["DSDLOGR"].clip(lower=0),
+                                marker_color="#2a6f97", width=dist["R"] * 0.2, name="dS/dlog r"))
+            if np.isfinite(row["R35"]):
+                fd.add_vline(x=row["R35"], line_dash="dash",
+                             annotation_text=f"R35 {row['R35']:.2f} µm")
+            fd.update_xaxes(type="log", title="Pore-throat radius (µm)", dtick=1)
+            fd.update_yaxes(title="dSHg / dlog r")
+            fd.update_layout(height=460, plot_bgcolor="white", margin=dict(t=30),
+                             title="Pore-throat sizes", showlegend=False)
+            c2.plotly_chart(fd, use_container_width=True)
+
+            cols = [c for c in ["SAMPLE", "DEPTH", "PHI", "K", "PD", "G", "PD2", "G2", "BV_INF",
+                                "R35", "K_THOMEER", "K_SWANSON", "FIT_RMS"] if c in summ]
+            st.dataframe(summ[cols].style.format(precision=3), hide_index=True,
+                         use_container_width=True, height=220)
+            st.caption("PD in psi (air–mercury), BV_INF as a fraction of bulk volume, R35 in µm, "
+                       "K in md. K_THOMEER and K_SWANSON are permeability estimated from the curve.")
+            if has_kphi:
+                c1, c2 = st.columns(2)
+                kx = go.Figure()
+                for col, nm, colr in [("K_THOMEER", "Thomeer", "#c44536"), ("K_SWANSON", "Swanson", "#2a6f97")]:
+                    if col in summ:
+                        kx.add_trace(go.Scatter(x=summ["K"], y=summ[col], mode="markers", name=nm,
+                                                text=summ["SAMPLE"],
+                                                marker=dict(size=8, color=colr, line=dict(color="#333", width=0.5))))
+                lim = [np.log10(max(summ["K"].min() / 3, 1e-3)), np.log10(summ["K"].max() * 3)]
+                kx.add_trace(go.Scatter(x=10 ** np.array(lim), y=10 ** np.array(lim), mode="lines",
+                                        line=dict(dash="dash", color="#888"), showlegend=False))
+                kx.update_xaxes(type="log", title="Core k (md)", dtick=1)
+                kx.update_yaxes(type="log", title="k from MICP (md)", dtick=1)
+                kx.update_layout(height=330, plot_bgcolor="white", margin=dict(t=30),
+                                 title="Permeability from the curve")
+                c1.plotly_chart(kx, use_container_width=True)
+                wr = fu.winland_r35(summ["K"], summ["PHI"])
+                rx = go.Figure(go.Scatter(x=wr, y=summ["R35"], mode="markers", text=summ["SAMPLE"],
+                                          marker=dict(size=8, color="#6b8e5a", line=dict(color="#333", width=0.5))))
+                lim = [np.log10(np.nanmin([wr.min(), summ["R35"].min()]) / 2),
+                       np.log10(np.nanmax([wr.max(), summ["R35"].max()]) * 2)]
+                rx.add_trace(go.Scatter(x=10 ** np.array(lim), y=10 ** np.array(lim), mode="lines",
+                                        line=dict(dash="dash", color="#888"), showlegend=False))
+                rx.update_xaxes(type="log", title="Winland R35 from core k, φ (µm)")
+                rx.update_yaxes(type="log", title="R35 from MICP (µm)")
+                rx.update_layout(height=330, plot_bgcolor="white", margin=dict(t=30),
+                                 title="R35: MICP against Winland", showlegend=False)
+                c2.plotly_chart(rx, use_container_width=True)
+
+        # ----- saturation-height ----------------------------------------------------
+        st.divider()
+        st.markdown("### Saturation-height on the log")
+        if not has_kphi:
+            st.info("The MICP table needs PHI and K for each sample to build a saturation-height model.")
+        else:
+            left, right = st.columns([1, 2.6])
+            with left:
+                model = st.radio("Model", ["Thomeer (Pd, G from √(k/φ))", "Leverett J (power law)"],
+                                 key="shf_model")
+                try:
+                    trend = micp.fit_thomeer_trend(summ)
+                except ValueError as e:
+                    trend = None
+                    st.warning(str(e))
+                js, sws = [], []
+                for n, gg in mdat.groupby("SAMPLE"):
+                    p_, s_ = micp.closure_correct(gg["PC"], gg["SHG"], closures[n])
+                    js.append(micp.leverett_j(p_, sc_lab, gg["K"].iloc[0], gg["PHI"].iloc[0]))
+                    sws.append(1 - s_)
+                jfit = micp.fit_power(np.concatenate(js), np.concatenate(sws))
+                if model.startswith("Thomeer") and trend:
+                    st.caption(f"log Pd = {trend['p0']:.3f} {trend['p1']:+.3f} log √(k/φ)  "
+                               f"(R² {trend['r2_pd']:.2f}); G = {trend['g0']:.3f} "
+                               f"{trend['g1']:+.3f} log √(k/φ); {trend['n']} samples.")
+                else:
+                    st.caption(f"Sw = {jfit['a']:.3f} J^{jfit['b']:.3f}  (R² {jfit['r2']:.2f} in log–log, "
+                               f"{jfit['n']} points). J uses the lab σ cos θ; on the log it uses the "
+                               "reservoir one.")
+                k_opts = well.candidates("perm")
+                k_name = st.selectbox("Permeability curve", k_opts,
+                                      index=0, key="shf_k") if well.find("perm") else None
+                if k_name is None:
+                    st.warning("Save a PERM curve in the Permeability tab first.")
+                phi_name = curve_select(well, "Porosity curve", "phi", "shf_phi", prefer="PHID")
+                sw_opts = ["(none)"] + well.candidates("sw")
+                sw_name = st.selectbox("Log Sw to compare", sw_opts,
+                                       index=1 if well.find("sw") else 0, key="shf_sw")
+                # TVD for heights: a TVD curve, else the survey, else MD.
+                if "TVD" in well:
+                    tvd_all, tvd_src = well["TVD"], "TVD curve"
+                elif st.session_state.get("survey_raw") is not None:
+                    raw = st.session_state["survey_raw"]
+                    cu = {c.upper().strip(): c for c in raw.columns}
+                    srv = survey.minimum_curvature(raw[cu["MD"]], raw[cu["INC"]], raw[cu["AZI"]])
+                    tvd_all, tvd_src = survey.md_to_tvd(srv, well.depth), "survey"
+                else:
+                    tvd_all, tvd_src = well.depth.astype(float), "MD (no survey: treated as vertical)"
+                st.caption(f"Heights use TVD from the {tvd_src}.")
+                tvd_z = tvd_all[zmask]
+                lo_t, hi_t = float(np.nanmin(tvd_z)), float(np.nanmax(tvd_z))
+                fwl_key = "shf_fwl"
+                if fwl_key not in st.session_state:
+                    st.session_state[fwl_key] = round(hi_t, 1)
+                vcut = st.slider("Fit only where Vsh <", 0.0, 1.0, 0.4, 0.05, key="shf_vcut") \
+                    if well.find("vsh") else None
+                fit_btn = st.button("Find FWL from log Sw", disabled=(k_name is None or sw_name == "(none)"))
+
+            if k_name is not None and phi_name is not None:
+                k_all = well[k_name]
+                phi_all = well[phi_name]
+                if model.startswith("Thomeer") and trend:
+                    def model_fn(z, fwl, k=None, p=None):
+                        return micp.sw_height_trend(z, fwl, k_all if k is None else k,
+                                                    phi_all if p is None else p, trend, drho,
+                                                    res=res_sys)
+                else:
+                    def model_fn(z, fwl, k=None, p=None):
+                        return micp.sw_height_j(z, fwl, k_all if k is None else k,
+                                                phi_all if p is None else p,
+                                                jfit["a"], jfit["b"], drho, sc_res)
+                fitmask = zmask & np.isfinite(tvd_all) & np.isfinite(k_all) & np.isfinite(phi_all) \
+                    & (k_all > 0) & (phi_all > 0.03)
+                if vcut is not None:
+                    fitmask &= np.nan_to_num(well[well.find("vsh")], nan=1.0) < vcut
+                if fit_btn and sw_name != "(none)":
+                    fitmask &= np.isfinite(well[sw_name])
+                    span = max(30.0, hi_t - lo_t)
+                    ff = micp.fit_fwl(tvd_all[fitmask], well[sw_name][fitmask],
+                                      lambda z, f: model_fn(z, f, k_all[fitmask], phi_all[fitmask]),
+                                      lo_t - 0.2 * span, hi_t + 0.5 * span, 0.1)
+                    st.session_state[fwl_key] = round(ff["fwl"], 1)
+                    st.session_state["shf_fit"] = (model, ff)
+                with left:
+                    fwl = st.number_input("Free-water level (TVD)", step=0.5, format="%.1f", key=fwl_key)
+                stored = st.session_state.get("shf_fit")
+                ff = stored[1] if isinstance(stored, tuple) and stored[0] == model else None
+                sw_mod = model_fn(tvd_all, fwl)
+                sw_mod = np.where(np.isfinite(k_all) & np.isfinite(phi_all) & (phi_all > 0), sw_mod, np.nan)
+                hafwl = fwl - tvd_all
+                with right:
+                    c1, c2, c3 = st.columns([0.9, 1.3, 0.8])
+                    dz = well.depth[zmask]
+                    tr = go.Figure()
+                    if sw_name != "(none)":
+                        tr.add_trace(go.Scattergl(x=well[sw_name][zmask], y=dz, mode="lines", name=f"Log {sw_name}",
+                                                  line=dict(color="#444", width=1)))
+                    tr.add_trace(go.Scattergl(x=sw_mod[zmask], y=dz, mode="lines", name="Saturation-height",
+                                              line=dict(color="#c44536", width=1.5)))
+                    fin = np.isfinite(tvd_all)
+                    if fin.any() and np.nanmin(tvd_all) <= fwl <= np.nanmax(tvd_all):
+                        fwl_md = float(np.interp(fwl, tvd_all[np.isfinite(tvd_all)],
+                                                 well.depth[np.isfinite(tvd_all)]))
+                        tr.add_hline(y=fwl_md, line_color="#2a6f97", line_dash="dash",
+                                     annotation_text=f"FWL {fwl:.1f} TVD")
+                    tr.update_xaxes(range=[0, 1], title="Sw")
+                    tr.update_yaxes(autorange="reversed", title=f"MD ({well.depth_unit})")
+                    tr.update_layout(height=620, plot_bgcolor="white", margin=dict(t=30),
+                                     title="Sw on the log", legend=dict(orientation="h", y=-0.08))
+                    c1.plotly_chart(tr, use_container_width=True)
+
+                    hx = go.Figure()
+                    show = zmask & np.isfinite(hafwl) & (hafwl > -5)
+                    if vcut is not None:
+                        show &= np.nan_to_num(well[well.find("vsh")], nan=1.0) < vcut
+                    if sw_name != "(none)":
+                        hx.add_trace(go.Scattergl(
+                            x=well[sw_name][show], y=hafwl[show], mode="markers", name="Log Sw",
+                            marker=dict(size=4, color=np.log10(np.clip(k_all[show], 1e-3, None)),
+                                        colorscale="Viridis", colorbar=dict(title="log k", x=1.02),
+                                        line=dict(width=0))))
+                    hh = np.linspace(0, max(1.0, float(np.nanmax(hafwl[show])) if show.any() else 50), 200)
+                    for kk in [1, 10, 100, 1000]:
+                        php = float(np.nanmedian(phi_all[show])) if show.any() else 0.2
+                        hx.add_trace(go.Scatter(x=model_fn(fwl - hh, fwl, np.full_like(hh, kk), np.full_like(hh, php)),
+                                                y=hh, mode="lines", name=f"{kk} md",
+                                                line=dict(color="#c44536", width=1, dash="dot")))
+                    hx.update_xaxes(range=[0, 1], title="Sw")
+                    hx.update_yaxes(title=f"Height above FWL ({well.depth_unit} TVD)")
+                    hx.update_layout(height=620, plot_bgcolor="white", margin=dict(t=30),
+                                     title="Sw against height",
+                                     legend=dict(orientation="h", y=-0.08))
+                    c2.plotly_chart(hx, use_container_width=True)
+                    c2.caption("Dotted lines: the model at 1, 10, 100 and 1000 md and the median φ.")
+
+                    if ff is not None:
+                        mf = go.Figure(go.Scatter(x=ff["curve"], y=ff["levels"], mode="lines",
+                                                  line=dict(color="#8a5a9e")))
+                        mf.add_hline(y=ff["fwl"], line_dash="dash",
+                                     annotation_text=f"best {ff['fwl']:.1f}")
+                        mf.update_yaxes(autorange="reversed", title="Trial FWL (TVD)")
+                        mf.update_xaxes(title="RMS Sw misfit")
+                        mf.update_layout(height=620, plot_bgcolor="white", margin=dict(t=30),
+                                         title="FWL search")
+                        c3.plotly_chart(mf, use_container_width=True)
+                    else:
+                        c3.info("Press “Find FWL from log Sw” to search for the level that best "
+                                "matches the log.")
+                    ok = zmask & np.isfinite(sw_mod)
+                    if sw_name != "(none)":
+                        both = fitmask & np.isfinite(well[sw_name]) & np.isfinite(sw_mod) & (hafwl > 0)
+                        if both.any():
+                            st.caption(f"RMS difference from log {sw_name} where fitted, above the FWL: "
+                                       f"{np.sqrt(np.mean((sw_mod[both] - well[sw_name][both]) ** 2)):.3f}")
+                    if st.button("Save SW_SHF and HAFWL to well", type="primary", disabled=not ok.any()):
+                        well.add_curve("HAFWL", hafwl, well.depth_unit, "Height above free-water level (TVD)",
+                                       "micp")
+                        save_curve(well, "SW_SHF", sw_mod, "v/v", "Sw from saturation-height", "micp",
+                                   dict(model=model, fwl=fwl, drho=drho, system=sysname, sigma=ift,
+                                        theta=ang, k=k_name, phi=phi_name,
+                                        trend=trend if model.startswith("Thomeer") else None,
+                                        j=None if model.startswith("Thomeer") else
+                                        {k_: jfit[k_] for k_ in ("a", "b")}))
+
+# ----- Pay summary -----------------------------------------------------------------
+with tabs[9]:
     st.subheader("Net reservoir and net pay")
     needed = {"VSH": "Shale volume", "SW": "Archie Sw"}
     missing = [f"{k} ({v} tab)" for k, v in needed.items() if k not in well]
@@ -848,7 +1165,7 @@ with tabs[8]:
         right.plotly_chart(log_plot(well, top=top, base=base, height=650), use_container_width=True)
 
 # ----- Trajectory -------------------------------------------------------------------
-with tabs[9]:
+with tabs[10]:
     st.subheader("Well trajectory (minimum curvature)")
     up = st.file_uploader("Survey CSV with MD, INC, AZI columns", type=["csv"], key="srv_up")
     if up is not None:
