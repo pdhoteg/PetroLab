@@ -30,6 +30,7 @@ covered by tests.
 | Seismic & AVO | Time–depth from the sonic; logs to time; Ricker or Ormsby wavelet; reflectivity and synthetic; angle gather; AVO at any interface by exact Zoeppritz, Aki–Richards and Shuey (2 and 3 term), critical angle, class I–IV; Gassmann substitution of the lower layer; intercept–gradient crossplot | — |
 | SedArch wells | Virtual wells through a SedArch_v1 result or SedArchPostPro_v1 output; see below | a new well |
 | Stratigraphy | The views of Sylvester, Straub & Covault (2024) for a SedArch model, all at one time step: map of the surface or deposit with the shoreline; section along x or y coloured by age or facies (topset, foreset, deep by water depth at deposition), with erosion surfaces, optionally flattened; Barrell plot of the elevation history at a probe with its preserved column and the share of time in deposition, erosion, vacuity and stasis; Wheeler diagram along the section | — |
+| Machine learning | Train on one or more wells (the current well, LAS/CSV uploads, or eight example wells through the SedArch delta model) and predict the current well. Classify a discrete log (lithology, facies, flow unit, or classes cut from a continuous log) with a random forest, with class probability as confidence and a mode filter; or predict a curve or core data (permeability, FZI, porosity, sonic, TOC) with gradient boosting, a random forest or an ensemble of neural networks, log10 for skewed targets. Validation by random split, blind wells, depth block or leave one well out; confusion matrix and per-class report or measured-vs-predicted crossplot; impurity and permutation importance; correlation heatmap with redundant logs flagged; grid search by well-based cross-validation; logs matched across wells by kind (RHOZ for RHOB, TNPH for NPHI) | `<TARGET>_RF` and `_CONF`, or `<TARGET>_ML` |
 
 The settings each module used are stored on the well (`well.params`) and the
 curve inventory shows which module made each curve. Export the whole well as
@@ -136,6 +137,23 @@ On the bundled deltaic model, the middle of the shelf keeps 8 % of the time
 as deposition and loses 59 % as vacuity to the two falls of sea level. The
 anoxic basin of the source-rock model keeps all of it.
 
+## Machine learning on logs
+
+The Machine learning tab uses scikit-learn (`petrolab.modules.ml`). Scaling
+and the log10 transform sit inside each model, so every validation fold
+fits them on its own training data. A random split mixes neighbouring
+depths into training and test and is optimistic; blind wells, depth blocks
+and leave one well out show how a model does on a well it has not seen.
+
+Two built-in checks:
+
+- **Core permeability on SYNTH-1:** gradient boosting on GR, RHOB, NPHI, DT
+  and RT predicts held-out plugs with R² 0.99 on log10 k.
+- **Lithology in the delta wells:** a random forest predicts coarse sand,
+  fine sand and shale with 63 % accuracy when each well is left out in turn.
+  Shale is almost always right. The two sands are often confused, because
+  their logs differ only through porosity.
+
 ## Install and run
 
 ```bash
@@ -190,4 +208,5 @@ pytest
 
 The first roadmap is complete: TOC and brittleness, GR motifs, synthetic
 seismogram and AVO, pore pressure and fracture gradient, NMR T2 simulation,
-and wells from SedArch models.
+and wells from SedArch models. Since then: stratigraphy in space and time,
+and machine learning on logs.
