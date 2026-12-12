@@ -816,6 +816,7 @@ with tabs[7]:
                     hide_index=True, use_container_width=True, height=460)
 
 # ----- MICP and saturation-height --------------------------------------------------
+LAM = "Lambda (Sw = a·Pc^−λ + b from RQI)"
 with tabs[8]:
     st.subheader("MICP and saturation-height")
     mdat = well.micp
@@ -1065,8 +1066,32 @@ with tabs[8]:
         else:
             left, right = st.columns([1, 2.6])
             with left:
-                model = st.radio("Model", ["Thomeer (Pd, G from √(k/φ))", "Leverett J (power law)"],
-                                 key="shf_model")
+                model = st.radio("Model", ["Thomeer (Pd, G from √(k/φ))", "Leverett J (power law)",
+                                           LAM], key="shf_model",
+                                 help="Lambda: Sw = a·Pc^−λ (+ b) fitted to each sample at reservoir "
+                                      "Pc, with a and λ tied to RQI = 0.0314 √(k/φ).")
+                ltrend, ltab = None, None
+                if model == LAM:
+                    l1, l2 = st.columns(2)
+                    lam_b = l1.checkbox("Fit b too", value=True, key="lam_b",
+                                        help="Sw = a·Pc^−λ + b: b is a floor (irreducible-like) "
+                                             "water. On the log b is the mean of the samples.")
+                    lam_pmax = l2.number_input("Fit up to Pc (res. psi)", 5.0, 5000.0, 200.0, 25.0,
+                                               key="lam_pmax",
+                                               help="Leave out higher pressures than the "
+                                                    "reservoir reaches above the FWL.")
+                    st.caption(f"{lam_pmax:.0f} psi is {micp.height(lam_pmax, drho):.0f} m "
+                               "above the FWL.")
+                    ltab = micp.lambda_table(mdat, closures, res=res_sys, fit_b=lam_b,
+                                             pc_max=lam_pmax, sw_max=0.95)
+                    use = st.session_state.get("lam_use")
+                    use_a = use_l = None
+                    if use is not None and len(use) == len(ltab):
+                        use_a, use_l = use["Use in a"].to_numpy(), use["Use in λ"].to_numpy()
+                    try:
+                        ltrend = micp.fit_lambda_trend(ltab, use_a, use_l)
+                    except ValueError as e:
+                        st.warning(str(e))
                 try:
                     trend = micp.fit_thomeer_trend(summ)
                 except ValueError as e:
@@ -1078,7 +1103,13 @@ with tabs[8]:
                     js.append(micp.leverett_j(p_, sc_lab, gg["K"].iloc[0], gg["PHI"].iloc[0]))
                     sws.append(1 - s_)
                 jfit = micp.fit_power(np.concatenate(js), np.concatenate(sws))
-                if model.startswith("Thomeer") and trend:
+                if model == LAM:
+                    if ltrend:
+                        st.caption(f"a = {ltrend['a0']:.3f} {ltrend['a1']:+.3f} log RQI "
+                                   f"(R² {ltrend['r2_a']:.2f}); λ = {ltrend['l0']:.3f} "
+                                   f"{ltrend['l1']:+.3f} log RQI (R² {ltrend['r2_l']:.2f}); "
+                                   f"b = {ltrend['b']:.3f}. RQI in µm, Pc in reservoir psi.")
+                elif model.startswith("Thomeer") and trend:
                     st.caption(f"log Pd = {trend['p0']:.3f} {trend['p1']:+.3f} log √(k/φ)  "
                                f"(R² {trend['r2_pd']:.2f}); G = {trend['g0']:.3f} "
                                f"{trend['g1']:+.3f} log √(k/φ); {trend['n']} samples.")
@@ -1118,7 +1149,11 @@ with tabs[8]:
             if k_name is not None and phi_name is not None:
                 k_all = well[k_name]
                 phi_all = well[phi_name]
-                if model.startswith("Thomeer") and trend:
+                if model == LAM and ltrend:
+                    def model_fn(z, fwl, k=None, p=None):
+                        return micp.sw_height_lambda(z, fwl, k_all if k is None else k,
+                                                     phi_all if p is None else p, ltrend, drho)
+                elif model.startswith("Thomeer") and trend:
                     def model_fn(z, fwl, k=None, p=None):
                         return micp.sw_height_trend(z, fwl, k_all if k is None else k,
                                                     phi_all if p is None else p, trend, drho,
@@ -1218,8 +1253,78 @@ with tabs[8]:
                                    dict(model=model, fwl=fwl, drho=drho, system=sysname, sigma=ift,
                                         theta=ang, k=k_name, phi=phi_name,
                                         trend=trend if model.startswith("Thomeer") else None,
-                                        j=None if model.startswith("Thomeer") else
+                                        lambda_trend=ltrend if model == LAM else None,
+                                        j=None if model != "Leverett J (power law)" else
                                         {k_: jfit[k_] for k_ in ("a", "b")}))
+
+            if model == LAM and ltab is not None:
+                with st.expander("Lambda model: fit of each sample and the RQI trends", expanded=True):
+                    e1, e2, e3 = st.columns([1.6, 1, 1])
+                    edit = ltab.assign(**{"Use in a": True, "Use in λ": True})
+                    prev = st.session_state.get("lam_use")
+                    if prev is not None and len(prev) == len(edit):
+                        edit["Use in a"] = prev["Use in a"].to_numpy()
+                        edit["Use in λ"] = prev["Use in λ"].to_numpy()
+                    shown = e1.data_editor(
+                        edit[["SAMPLE", "DEPTH", "K", "PHI", "RQI", "A", "LAMBDA", "B", "RMSE",
+                              "Use in a", "Use in λ"]].rename(columns={"LAMBDA": "λ", "A": "a",
+                                                                       "B": "b"}),
+                        hide_index=True, use_container_width=True, key="lam_editor",
+                        disabled=["SAMPLE", "DEPTH", "K", "PHI", "RQI", "a", "λ", "b", "RMSE"],
+                        column_config={c: st.column_config.NumberColumn(format="%.3f")
+                                       for c in ("RQI", "a", "λ", "b", "RMSE", "PHI")})
+                    new_use = shown[["Use in a", "Use in λ"]].reset_index(drop=True)
+                    if prev is None or not new_use.equals(prev.reset_index(drop=True)):
+                        st.session_state["lam_use"] = new_use
+                        if prev is not None:
+                            st.rerun()
+                    e1.caption("Untick a sample to leave it out of the a or λ trend. Fits use "
+                               "closure-corrected curves at reservoir Pc, Sw below 0.95.")
+                    for col, key, box in (("A", "a", e2), ("LAMBDA", "l", e3)):
+                        used = new_use["Use in a" if key == "a" else "Use in λ"].to_numpy(bool)
+                        fig = go.Figure()
+                        fig.add_trace(go.Scatter(x=ltab["RQI"][used], y=ltab[col][used],
+                                                 mode="markers", name="used",
+                                                 marker=dict(color="#2a6f97", size=8)))
+                        if (~used).any():
+                            fig.add_trace(go.Scatter(x=ltab["RQI"][~used], y=ltab[col][~used],
+                                                     mode="markers", name="left out",
+                                                     marker=dict(color="#bbb", size=8,
+                                                                 symbol="x")))
+                        if ltrend:
+                            xr = np.geomspace(np.nanmin(ltab["RQI"]), np.nanmax(ltab["RQI"]), 50)
+                            fig.add_trace(go.Scatter(
+                                x=xr, y=ltrend[f"{key}0"] + ltrend[f"{key}1"] * np.log10(xr),
+                                mode="lines", name=f"R² {ltrend[f'r2_{key}']:.2f}",
+                                line=dict(color="#c44536")))
+                        fig.update_xaxes(type="log", title="RQI (µm)")
+                        fig.update_yaxes(title="a" if key == "a" else "λ")
+                        fig.update_layout(height=330, plot_bgcolor="white", margin=dict(t=30),
+                                          title=f"RQI vs {'a' if key == 'a' else 'λ'}",
+                                          legend=dict(orientation="h", y=-0.3))
+                        box.plotly_chart(fig, use_container_width=True)
+                    pick = e1.selectbox("Sample to show", list(ltab["SAMPLE"]), key="lam_pick")
+                    g = mdat[mdat["SAMPLE"] == pick]
+                    p_, s_ = micp.closure_correct(g["PC"], g["SHG"], closures[pick])
+                    pr = micp.to_reservoir(p_, micp.HG, res_sys)
+                    row = ltab[ltab["SAMPLE"] == pick].iloc[0]
+                    fig = go.Figure()
+                    fig.add_trace(go.Scatter(x=1 - s_, y=pr, mode="markers", name="MICP",
+                                             marker=dict(color="#444", size=5)))
+                    pp = np.geomspace(max(pr[pr > 0].min(), 0.1), pr.max(), 100)
+                    fig.add_trace(go.Scatter(x=micp.sw_lambda(pp, row["A"], row["LAMBDA"], row["B"]),
+                                             y=pp, mode="lines", name="fit",
+                                             line=dict(color="#c44536")))
+                    fig.add_hline(y=lam_pmax, line_dash="dot", line_color="#888",
+                                  annotation_text="fit limit")
+                    fig.update_xaxes(range=[0, 1], title="Sw")
+                    fig.update_yaxes(type="log", title="Reservoir Pc (psi)")
+                    fig.update_layout(height=330, plot_bgcolor="white", margin=dict(t=30),
+                                      title=f"{pick}: a {row['A']:.3f}, λ {row['LAMBDA']:.3f}, "
+                                            f"b {row['B']:.3f}")
+                    e1.plotly_chart(fig, use_container_width=True)
+                    e1.download_button("Coefficients (CSV)", ltab.to_csv(index=False).encode(),
+                                       "lambda_coefficients.csv", "text/csv", key="lam_dl")
 
 # ----- Pay summary -----------------------------------------------------------------
 with tabs[9]:

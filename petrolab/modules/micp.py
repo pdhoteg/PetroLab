@@ -13,6 +13,8 @@ saturation SHg (fraction of pore volume). From them:
 * relative permeability from the curve: Purcell, Burdine, and Brooks–Corey
   fitted to the curve with Burdine's equations,
 * Leverett J-function and a power-law fit Sw = a J^b,
+* the Lambda model Sw = a Pc^-lambda (+ b) fitted to each sample at reservoir
+  conditions, with a and lambda tied to RQI = 0.0314 sqrt(k / phi),
 * conversion to reservoir conditions and height above the free-water level,
 * saturation-height on a log: Sw from height, k and phi, and a search for the
   free-water level that best matches log Sw.
@@ -408,6 +410,117 @@ def sw_height_trend(tvd, fwl: float, k, phi, trend: dict, drho: float, lab=HG,
         shg = np.where(pc_lab > pd_, np.exp(-g / np.log10(pc_lab / pd_)), 0.0)
     sw = np.clip(1 - np.nan_to_num(shg), 0.0, 1.0)
     return np.where(np.isfinite(pd_) & np.isfinite(g), sw, np.nan)
+
+
+# ----- Lambda model: Sw = a Pc^-lambda (+ b) ----------------------------------------
+def rqi(k, phi):
+    """Reservoir quality index (um) = 0.0314 sqrt(k / phi), k in md, phi fraction"""
+    with np.errstate(divide="ignore", invalid="ignore"):
+        return 0.0314 * np.sqrt(np.asarray(k, float) / np.asarray(phi, float))
+
+
+def sw_lambda(pc_res, a: float, lam: float, b: float = 0.0):
+    """Sw = a Pc^-lambda + b at reservoir Pc (psi), held between 0 and 1"""
+    pc = np.asarray(pc_res, float)
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        sw = np.where(pc > 0, a * pc ** (-np.asarray(lam, float)) + b, 1.0)
+    return np.clip(sw, 0.0, 1.0)
+
+
+def fit_lambda(pc_res, sw, fit_b: bool = False, sw_max: float = 0.98,
+               pc_max: float | None = None) -> dict:
+    """Fit Sw = a Pc^-lambda (+ b) to one sample's reservoir Pc (psi) and Sw.
+
+    Without b it is a straight line in log-log; with b (an irreducible-like
+    floor, 0 <= b < min Sw) it is a least-squares fit started from that line.
+    Points at Sw >= sw_max (before entry) are left out, and above pc_max
+    (reservoir psi) when given, to fit only the heights of the reservoir."""
+    pc, sw = np.asarray(pc_res, float), np.asarray(sw, float)
+    ok = np.isfinite(pc) & np.isfinite(sw) & (pc > 0) & (sw > 0) & (sw < sw_max)
+    if pc_max is not None:
+        ok &= pc <= pc_max
+    out = {"a": np.nan, "lambda": np.nan, "b": 0.0, "rmse": np.nan, "n": int(ok.sum())}
+    if ok.sum() < 3:
+        return out
+    x, y = pc[ok], sw[ok]
+    slope, la = np.polyfit(np.log10(x), np.log10(y), 1)
+    a, lam, b = 10 ** la, -slope, 0.0
+    if fit_b and ok.sum() >= 4:
+        try:
+            (a, lam, b), _ = curve_fit(lambda p, a_, l_, b_: a_ * p ** (-l_) + b_, x, y,
+                                       p0=[a, lam, 0.0],
+                                       bounds=([0, 0, 0], [np.inf, 10, max(y.min() * 0.999, 1e-6)]),
+                                       maxfev=20000)
+        except (RuntimeError, ValueError):
+            pass
+    res = y - (a * x ** (-lam) + b)
+    out.update(a=float(a), b=float(b), rmse=float(np.sqrt(np.mean(res ** 2))))
+    out["lambda"] = float(lam)
+    return out
+
+
+def fit_lambda_trend(table: pd.DataFrame, use_a=None, use_lam=None) -> dict:
+    """Tie a and lambda to rock quality: a = a0 + a1 log10 RQI and
+    lambda = l0 + l1 log10 RQI, over samples with RQI, a and lambda.
+
+    use_a and use_lam are optional boolean masks to leave samples out of one
+    fit or the other. Returns the coefficients, R² of each fit, the mean b
+    and the numbers of samples."""
+    d = table.copy()
+    ok = np.isfinite(d["RQI"]) & (d["RQI"] > 0) & np.isfinite(d["A"]) & np.isfinite(d["LAMBDA"])
+    out = {}
+    for col, key, use in (("A", "a", use_a), ("LAMBDA", "l", use_lam)):
+        m = ok & (np.ones(len(d), bool) if use is None else np.asarray(use, bool))
+        lx = np.log10(d["RQI"][m].to_numpy(float))
+        y = d[col][m].to_numpy(float)
+        if m.sum() < 2 or np.ptp(lx) == 0:
+            raise ValueError("need at least two fitted samples with different RQI")
+        c1, c0 = np.polyfit(lx, y, 1)
+        pred = c0 + c1 * lx
+        ss = np.sum((y - y.mean()) ** 2)
+        out.update({f"{key}0": float(c0), f"{key}1": float(c1),
+                    f"r2_{key}": float(1 - np.sum((y - pred) ** 2) / ss) if ss > 0 else 1.0,
+                    f"n_{key}": int(m.sum())})
+    out["b"] = float(np.nanmean(table.loc[ok, "B"])) if "B" in table else 0.0
+    return out
+
+
+def lambda_from_trend(k, phi, trend: dict):
+    """a and lambda at log depths from a fit_lambda_trend result"""
+    with np.errstate(divide="ignore", invalid="ignore"):
+        lx = np.log10(rqi(k, phi))
+    a = np.clip(trend["a0"] + trend["a1"] * lx, 1e-6, None)
+    lam = np.clip(trend["l0"] + trend["l1"] * lx, 1e-4, None)
+    return a, lam
+
+
+def sw_height_lambda(tvd, fwl: float, k, phi, trend: dict, drho: float):
+    """Sw on a log from the Lambda model: reservoir Pc from height above FWL"""
+    h = fwl - np.asarray(tvd, float)
+    pc = pc_at_height(np.clip(h, 0, None), drho)
+    a, lam = lambda_from_trend(k, phi, trend)
+    sw = sw_lambda(pc, a, lam, trend.get("b", 0.0))
+    sw = np.where(h > 0, sw, 1.0)
+    return np.where(np.isfinite(a) & np.isfinite(lam), sw, np.nan)
+
+
+def lambda_table(samples: pd.DataFrame, closure: dict | None = None, res=SYSTEMS["Oil–water (reservoir)"],
+                 lab=HG, fit_b: bool = False, pc_max: float | None = None,
+                 sw_max: float = 0.98) -> pd.DataFrame:
+    """Lambda fit of every sample of a normalised MICP table (lab Pc, SHg),
+    after closure correction and conversion to reservoir Pc"""
+    rows = []
+    for name, g in samples.groupby("SAMPLE", sort=False):
+        pc, shg = g["PC"].to_numpy(float), g["SHG"].to_numpy(float)
+        if closure and name in closure:
+            pc, shg = closure_correct(pc, shg, closure[name])
+        f = fit_lambda(to_reservoir(pc, lab, res), 1 - np.asarray(shg), fit_b, sw_max, pc_max)
+        k = float(g["K"].iloc[0]) if "K" in g else np.nan
+        phi = float(g["PHI"].iloc[0]) if "PHI" in g else np.nan
+        rows.append({"SAMPLE": name, "DEPTH": float(g["DEPTH"].iloc[0]) if "DEPTH" in g else np.nan,
+                     "K": k, "PHI": phi, "RQI": float(rqi(k, phi)), "A": f["a"],
+                     "LAMBDA": f["lambda"], "B": f["b"], "RMSE": f["rmse"], "N": f["n"]})
+    return pd.DataFrame(rows)
 
 
 def fit_fwl(tvd, sw_log, model, lo: float, hi: float, step: float = 0.1) -> dict:

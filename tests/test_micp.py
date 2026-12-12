@@ -222,3 +222,51 @@ def test_kr_end_points_and_monotonic(synth):
         assert kr["KRNW"].iloc[-1] == pytest.approx(0.0)
         assert (np.diff(kr["KRW"]) >= -1e-12).all() and (np.diff(kr["KRNW"]) <= 1e-12).all()
         assert (kr["KRW"] + kr["KRNW"] <= 1 + 1e-9).all()
+
+
+# ----- Lambda model -----------------------------------------------------------------
+def test_lambda_fit_recovers_parameters():
+    pc = np.geomspace(2, 400, 25)
+    sw = 0.8 * pc ** -0.45
+    f = micp.fit_lambda(pc, sw)
+    assert f["a"] == pytest.approx(0.8, rel=1e-6) and f["lambda"] == pytest.approx(0.45, rel=1e-6)
+    f = micp.fit_lambda(pc, 0.6 * pc ** -0.7 + 0.12, fit_b=True)
+    assert (f["a"], f["lambda"], f["b"]) == pytest.approx((0.6, 0.7, 0.12), rel=1e-3)
+    lo = micp.sw_lambda([0, 1e9, 1e-6], 0.8, 0.45)
+    assert lo[0] == 1.0 and 0 < lo[1] < 1e-3 and lo[2] == 1.0
+
+
+def test_lambda_trend_and_log():
+    k = np.array([1, 10, 100, 1000.0])
+    phi = np.array([0.1, 0.15, 0.2, 0.25])
+    lx = np.log10(micp.rqi(k, phi))
+    t = pd.DataFrame({"RQI": micp.rqi(k, phi), "A": 0.5 - 0.1 * lx, "LAMBDA": 0.3 + 0.2 * lx,
+                      "B": 0.0})
+    tr = micp.fit_lambda_trend(t)
+    assert (tr["a0"], tr["a1"], tr["l0"], tr["l1"]) == pytest.approx((0.5, -0.1, 0.3, 0.2))
+    with pytest.raises(ValueError):
+        micp.fit_lambda_trend(t, use_a=[True, False, False, False])
+    tvd = np.array([1990.0, 2000.0, 2010.0])
+    sw = micp.sw_height_lambda(tvd, 2005.0, np.full(3, 100.0), np.full(3, 0.2), tr, 0.3)
+    a, lam = micp.lambda_from_trend(100.0, 0.2, tr)
+    pc = micp.pc_at_height(15.0, 0.3)
+    assert sw[0] == pytest.approx(a * pc ** -lam) and sw[2] == 1.0 and sw[0] < sw[1] < 1
+    # better rock holds less water at the same height
+    assert micp.sw_height_lambda(tvd[:1], 2005, np.array([1000.0]), np.array([0.25]), tr, 0.3)[0] \
+        < micp.sw_height_lambda(tvd[:1], 2005, np.array([1.0]), np.array([0.1]), tr, 0.3)[0]
+
+
+def test_lambda_on_the_sample_micp():
+    import sys
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples"))
+    from make_synthetic import build_micp
+    d = micp.normalise(build_micp())
+    closure = {n: micp.pick_closure(g.PC, g.SHG) for n, g in d.groupby("SAMPLE")}
+    loose = micp.lambda_table(d, closure, res=OW, sw_max=0.95)
+    tab = micp.lambda_table(d, closure, res=OW, fit_b=True, pc_max=200, sw_max=0.95)
+    assert len(tab) == d["SAMPLE"].nunique()
+    assert (tab["RMSE"] < 0.03).all() and tab["RMSE"].mean() < loose["RMSE"].mean() / 3
+    tr = micp.fit_lambda_trend(tab)
+    # better rock: less water at entry (a falls) and a faster fall with Pc (λ rises)
+    assert tr["a1"] < 0 < tr["l1"] and tr["r2_a"] > 0.9 and tr["n_a"] == len(tab)

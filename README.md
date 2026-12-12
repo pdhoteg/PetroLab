@@ -20,7 +20,7 @@ covered by tests.
 | Permeability | Timur, Tixier, Coates; Swi from the Sw curve or a Buckles number; core calibration (multiplier or power law) | `PERM`, `SWI` |
 | Flow units | Winland R35 and pore-throat classes, RQI/FZI, Lorenz plot and coefficient, stratigraphic flow profile, flow units with storage and flow capacity | `R35`, `FZI`, `FLOW_UNIT` |
 | Multimineral | Weighted non-negative least squares of GR, RHOB, NPHI, DT, PEF (as U) and resistivity against an editable mineral and fluid library, volumes summing to one; modelled-vs-measured logs, misfit, and a synthetic check of which components the logs can resolve | `V_<COMPONENT>`, `PHI_MM`, `SW_MM`, `MM_MISFIT` |
-| MICP & Sw-height | Closure correction; Thomeer fit (one or two pore systems); pore-throat radius, R35 and size distribution; k from the curve (Thomeer, Swanson, Purcell with its lithology factor calibrated to core); pore systems as a sum of GEV curves (ξ = 1 is Thomeer's hyperbola); drainage relative permeability (Purcell, Burdine, Brooks–Corey); lab to reservoir Pc and height above the free-water level; saturation-height on the log from Thomeer Pd and G tied to √(k/φ), or a Leverett J power law; a search for the free-water level that best matches log Sw | `SW_SHF`, `HAFWL` |
+| MICP & Sw-height | Closure correction; Thomeer fit (one or two pore systems); pore-throat radius, R35 and size distribution; k from the curve (Thomeer, Swanson, Purcell with its lithology factor calibrated to core); pore systems as a sum of GEV curves (ξ = 1 is Thomeer's hyperbola); drainage relative permeability (Purcell, Burdine, Brooks–Corey); lab to reservoir Pc and height above the free-water level; saturation-height on the log from Thomeer Pd and G tied to √(k/φ), a Leverett J power law, or the Lambda model Sw = a·Pc^−λ (+ b) fitted to each sample at reservoir Pc with a and λ tied to RQI = 0.0314 √(k/φ) (samples can be left out of either trend); a search for the free-water level that best matches log Sw | `SW_SHF`, `HAFWL` |
 | Pay summary | Vsh, φ and Sw cutoffs; net reservoir, net pay, HC pore thickness | `RES_FLAG`, `PAY_FLAG` |
 | Trajectory | Minimum-curvature survey; 3D path; TVD at log depths | `TVD` |
 | NMR | T2 distributions forward-modelled from φ, Vsh, Sw and k (clay-bound water, log-normal pore sizes tied to k by inverse SDR, hydrocarbon filling the largest pores, oil T2 from viscosity, gas hydrogen index, polarisation); noisy CPMG echo trains inverted again (SVD compression, Tikhonov NNLS); bound and free fluid, T2 log mean, SDR and Timur–Coates k | `MPHI`, `MBVI`, `MFFI`, `MCBW`, `T2LM`, `KSDR`, `KTIM` |
@@ -136,6 +136,26 @@ for any stack of surfaces (time on axis 0):
 On the bundled deltaic model, the middle of the shelf keeps 8 % of the time
 as deposition and loses 59 % as vacuity to the two falls of sea level. The
 anoxic basin of the source-rock model keeps all of it.
+
+## Lambda saturation-height
+
+The Lambda model fits Sw = a·Pc^−λ, optionally + b, to each MICP sample.
+The fit uses the closure-corrected curve at reservoir Pc and only pressures
+the reservoir reaches (200 psi by default). Then a and λ are each fitted as
+a straight line in log RQI, and b is the mean of the samples. On the log,
+height above the free-water level gives Pc, and the PERM and porosity
+curves give RQI.
+
+On SYNTH-1 with b fitted, each sample's misfit is 0.006–0.021 Sw. Better
+rock has a lower a and a higher λ. Searching for the free-water level that
+best matches the Archie Sw gives these results (the true level is
+1682.7 m TVD):
+
+| Model | Free-water level (m TVD) | RMS difference in Sw |
+|---|---|---|
+| Thomeer | 1687.4 | 0.023 |
+| Lambda | 1687.7 | 0.028 |
+| Leverett J | 1682.4 | 0.065 |
 
 ## Machine learning on logs
 
