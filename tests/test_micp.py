@@ -141,3 +141,84 @@ def test_sample_well_sw_rises_toward_contact():
     low = clean & (t["depth"] > 1740) & (t["depth"] < ms.OWC)
     assert np.median(t["sw"][high]) < 0.2 < np.median(t["sw"][low])
     assert (t["sw"][t["depth"] > ms.FWL_MD] == 1).all()
+
+
+# ----- GEV, Purcell, relative permeability ------------------------------------------
+def test_gev_with_xi_one_is_thomeer():
+    pc = np.logspace(0, 4.5, 80)
+    pd_, g = 8.0, 0.3
+    gev = micp.gev_cdf(np.log10(pc), np.log10(pd_) + g, g, 1.0)
+    assert np.allclose(gev, micp.thomeer(pc, pd_, g, 1.0), atol=1e-12)
+
+
+def test_gev_gumbel_limit_and_pdf():
+    x = np.linspace(-2, 4, 400)
+    assert np.allclose(micp.gev_cdf(x, 0.5, 0.7, 1e-12), micp.gev_cdf(x, 0.5, 0.7, 1e-4), atol=1e-3)
+    area = np.sum(micp.gev_pdf(x, 0.5, 0.7, 0.2)) * (x[1] - x[0])
+    assert area == pytest.approx(micp.gev_cdf(4, 0.5, 0.7, 0.2) - micp.gev_cdf(-2, 0.5, 0.7, 0.2), abs=0.01)
+    xs = np.linspace(-1, 3, 20001)
+    assert micp.gev_mode(0.5, 0.7, 0.2) == pytest.approx(xs[np.argmax(micp.gev_pdf(xs, 0.5, 0.7, 0.2))], abs=1e-3)
+
+
+def test_gev_fit_recovers_two_systems():
+    pc = np.logspace(-0.3, 4.7, 90)
+    true = [(0.6, 1.0, 0.25, 0.1), (0.35, 2.8, 0.3, -0.1)]
+    f = micp.fit_gev(pc, micp.gev_curve(pc, true), 2)
+    c = f["components"]
+    assert f["rms"] < 1e-3
+    assert c["W"].tolist() == pytest.approx([0.6, 0.35], abs=0.02)
+    assert c["MU"].tolist() == pytest.approx([1.0, 2.8], abs=0.03)
+
+
+def test_gev_on_synthetic_plug_matches_thomeer(synth):
+    df, truth, _ = synth
+    g = df[df["SAMPLE"] == "P01"]
+    pc, sh = micp.closure_correct(g["PC"], g["SHG"], micp.pick_closure(g["PC"], g["SHG"]))
+    c = micp.fit_gev(pc, sh, 1)["components"].iloc[0]
+    t = truth.set_index("SAMPLE").loc["P01"]
+    assert c["XI"] == pytest.approx(1.0, abs=0.15)
+    assert c["SIGMA"] == pytest.approx(t["G"], abs=0.03)
+    assert 10 ** (c["MU"] - c["SIGMA"]) == pytest.approx(t["PD"], rel=0.05)
+
+
+def test_purcell_k_for_a_single_tube_size():
+    # Every pore entered at one pressure: integral dS / Pc^2 = 1 / Pc^2.
+    pc = np.array([9.999, 10.0, 10.001, 1e5])
+    shg = np.array([0.0, 0.5, 1.0, 1.0])
+    assert micp.purcell_integral(pc, shg) == pytest.approx(0.01, rel=1e-3)
+    # Tubes of radius r: k = phi * lam * r^2 / 8, in m^2.
+    r = micp.throat_radius(10.0) * 1e-6
+    k = micp.purcell_k(pc, shg, 0.2, 1.0)
+    assert k == pytest.approx(0.2 * r ** 2 / 8 / 9.869233e-16, rel=2e-3)
+
+
+def test_purcell_lambda_calibrates_to_core(synth):
+    df, _, sm = synth
+    lam = micp.fit_purcell_lambda(sm)
+    sm2 = micp.summarise(df, 1, {n: micp.pick_closure(g["PC"], g["SHG"])
+                                 for n, g in df.groupby("SAMPLE")}, lam)
+    assert np.mean(np.log10(sm2["K_PURCELL"] / sm2["K"])) == pytest.approx(0.0, abs=1e-6)
+
+
+def test_burdine_with_brooks_corey_curve_is_analytic():
+    swi, lam, pe = 0.15, 1.5, 5.0
+    swe = np.linspace(1e-4, 1, 4000)
+    sw = swi + (1 - swi) * swe
+    pc = pe * swe ** (-1 / lam)
+    num = micp.kr_burdine(pc, 1 - sw, swi=swi, sw_grid=[0.3, 0.5, 0.8])
+    ana = micp.kr_brooks_corey(swi, lam, [0.3, 0.5, 0.8])
+    assert np.allclose(num["KRW"], ana["KRW"], atol=2e-3)
+    assert np.allclose(num["KRNW"], ana["KRNW"], atol=2e-3)
+    bc = micp.fit_brooks_corey(pc, 1 - sw, swi)
+    assert bc["lam"] == pytest.approx(lam, rel=1e-3) and bc["pe"] == pytest.approx(pe, rel=1e-3)
+
+
+def test_kr_end_points_and_monotonic(synth):
+    df, _, _ = synth
+    g = df[df["SAMPLE"] == "P06"]
+    pc, sh = micp.closure_correct(g["PC"], g["SHG"], micp.pick_closure(g["PC"], g["SHG"]))
+    for kr in (micp.kr_purcell(pc, sh), micp.kr_burdine(pc, sh)):
+        assert kr["KRW"].iloc[-1] == pytest.approx(1.0) and kr["KRW"].iloc[0] == 0
+        assert kr["KRNW"].iloc[-1] == pytest.approx(0.0)
+        assert (np.diff(kr["KRW"]) >= -1e-12).all() and (np.diff(kr["KRNW"]) <= 1e-12).all()
+        assert (kr["KRW"] + kr["KRNW"] <= 1 + 1e-9).all()

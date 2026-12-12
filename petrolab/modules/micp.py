@@ -7,7 +7,11 @@ saturation SHg (fraction of pore volume). From them:
 * Thomeer hyperbola fit, one or two pore systems:
   Bv = Bv_inf * exp(-G / log10(Pc / Pd)) for Pc > Pd, Bv in fraction of bulk,
 * pore-throat radius (Washburn) and its distribution, R35,
-* permeability from the curve: Thomeer (1983) and Swanson (1981),
+* permeability from the curve: Thomeer (1983), Swanson (1981) and Purcell
+  (1949) with a lithology factor that can be calibrated to core,
+* pore systems as a sum of generalised extreme value (GEV) curves in log Pc,
+* relative permeability from the curve: Purcell, Burdine, and Brooks–Corey
+  fitted to the curve with Burdine's equations,
 * Leverett J-function and a power-law fit Sw = a J^b,
 * conversion to reservoir conditions and height above the free-water level,
 * saturation-height on a log: Sw from height, k and phi, and a search for the
@@ -169,6 +173,164 @@ def throat_distribution(pc, shg, sigma=HG[0], theta=HG[1]) -> pd.DataFrame:
     return pd.DataFrame({"R": 10 ** ((lr[1:] + lr[:-1]) / 2), "DSDLOGR": d})
 
 
+# ----- Purcell permeability ---------------------------------------------------------
+def _sorted_curve(pc, shg):
+    pc, shg = np.asarray(pc, float), np.asarray(shg, float)
+    ok = np.isfinite(pc) & np.isfinite(shg) & (pc > 0)
+    order = np.argsort(pc[ok])
+    return pc[ok][order], np.maximum.accumulate(np.clip(shg[ok][order], 0, 1))
+
+
+def purcell_integral(pc, shg) -> float:
+    """Integral of dS / Pc^2 over the curve (S as a fraction of pore volume, Pc psi)."""
+    pc, shg = _sorted_curve(pc, shg)
+    inv = 1.0 / pc ** 2
+    return float(np.sum(0.5 * (inv[1:] + inv[:-1]) * np.diff(shg)))
+
+
+def purcell_k(pc, shg, phi: float, lam: float = 0.216, sigma=HG[0], theta=HG[1]) -> float:
+    """Purcell (1949) permeability, md: phi * lam * (sigma cos theta)^2 / 2 * integral
+    of dS / Pc^2, from bundles of capillary tubes. lam is the lithology factor
+    (0.216 in Purcell's data); calibrate it to core where possible."""
+    sc = sigma_cos(sigma, theta) * 1e-3                    # N/m
+    const = sc ** 2 / 2 / 6894.757 ** 2 / 9.869233e-16     # md per (1/psi^2)
+    return float(const * phi * lam * purcell_integral(pc, shg))
+
+
+def fit_purcell_lambda(summary: pd.DataFrame) -> float:
+    """Lithology factor that makes Purcell k match core k (geometric mean ratio)."""
+    d = summary.dropna(subset=["K", "K_PURCELL"])
+    d = d[(d["K"] > 0) & (d["K_PURCELL"] > 0)]
+    if not len(d):
+        return float("nan")
+    return float(0.216 * 10 ** np.mean(np.log10(d["K"] / d["K_PURCELL"])))
+
+
+# ----- GEV pore systems -------------------------------------------------------------
+def gev_cdf(x, mu: float, sigma: float, xi: float):
+    """Generalised extreme value distribution function."""
+    z = (np.asarray(x, float) - mu) / sigma
+    if abs(xi) < 1e-10:
+        return np.exp(-np.exp(-z))
+    t = 1 + xi * z
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        f = np.exp(-np.power(np.clip(t, 1e-300, None), -1 / xi))
+    return np.where(t > 0, f, 0.0 if xi > 0 else 1.0)
+
+
+def gev_pdf(x, mu: float, sigma: float, xi: float):
+    z = (np.asarray(x, float) - mu) / sigma
+    if abs(xi) < 1e-10:
+        return np.exp(-z - np.exp(-z)) / sigma
+    t = 1 + xi * z
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        tt = np.clip(t, 1e-300, None)
+        f = tt ** (-1 / xi - 1) * np.exp(-tt ** (-1 / xi)) / sigma
+    return np.where(t > 0, f, 0.0)
+
+
+def gev_mode(mu: float, sigma: float, xi: float) -> float:
+    if abs(xi) < 1e-10:
+        return mu
+    return mu + sigma * ((1 + xi) ** (-xi) - 1) / xi
+
+
+def gev_curve(pc, comps):
+    """Mercury saturation from GEV pore systems; comps is a list of (w, mu, sigma, xi)
+    with mu and sigma in log10 psi."""
+    x = np.log10(np.asarray(pc, float))
+    return sum(w * gev_cdf(x, m, s, k) for w, m, s, k in comps)
+
+
+def fit_gev(pc, shg, n: int = 1) -> dict:
+    """Fit mercury saturation against log10 Pc with n GEV pore systems.
+
+    A GEV with xi = 1 is Thomeer's hyperbola: G = sigma, log10 Pd = mu - sigma.
+
+    Returns {'components': DataFrame (W, MU, SIGMA, XI, MODE_PC, MODE_R) in rising
+    pressure, 'rms'}.
+    """
+    pc, shg = _sorted_curve(pc, shg)
+    x = np.log10(pc)
+    top = float(shg.max())
+
+    def model(xx, *th):
+        return sum(th[4 * i] * gev_cdf(xx, th[4 * i + 1], th[4 * i + 2], th[4 * i + 3])
+                   for i in range(n))
+
+    p0, lo, hi = [], [], []
+    for i in range(n):
+        q = (i + 0.5) / n * top
+        mu0 = float(np.interp(q, shg, x))
+        p0 += [top / n, mu0, 0.25, 0.5]
+        lo += [0.0, x.min() - 1, 0.01, -0.9]
+        hi += [1.2, x.max() + 1, 3.0, 2.0]
+    th, _ = curve_fit(model, x, shg, p0=p0, bounds=(lo, hi), maxfev=40000)
+    comps = sorted([tuple(th[4 * i:4 * i + 4]) for i in range(n)], key=lambda c: c[1])
+    rows = []
+    for w, m, s_, k in comps:
+        mode = gev_mode(m, s_, k)
+        rows.append({"W": w, "MU": m, "SIGMA": s_, "XI": k, "MODE_PC": 10 ** mode,
+                     "MODE_R": float(throat_radius(10 ** mode))})
+    resid = model(x, *th) - shg
+    return {"components": pd.DataFrame(rows), "rms": float(np.sqrt(np.mean(resid ** 2))),
+            "params": comps}
+
+
+# ----- relative permeability from the curve -----------------------------------------
+def _wetting_integrals(pc, shg):
+    """Wetting saturation (ascending) and the running integral of dS / Pc^2 from the
+    lowest wetting saturation the curve reaches."""
+    pc, shg = _sorted_curve(pc, shg)
+    sw = (1 - shg)[::-1]                 # ascending wetting saturation
+    inv = (1.0 / pc ** 2)[::-1]
+    cum = np.concatenate([[0.0], np.cumsum(0.5 * (inv[1:] + inv[:-1]) * np.diff(sw))])
+    return sw, cum
+
+
+def kr_purcell(pc, shg, sw_grid=None) -> pd.DataFrame:
+    """Purcell: krw = I(Sw) / I(1), krnw = 1 - krw, I = integral of dS / Pc^2."""
+    sw, cum = _wetting_integrals(pc, shg)
+    grid = np.linspace(0, 1, 101) if sw_grid is None else np.asarray(sw_grid, float)
+    i = np.interp(grid, sw, cum, left=0.0, right=cum[-1]) / cum[-1]
+    return pd.DataFrame({"SW": grid, "KRW": i, "KRNW": 1 - i})
+
+
+def kr_burdine(pc, shg, swi: float | None = None, sw_grid=None) -> pd.DataFrame:
+    """Burdine: krw = Swe^2 I(Sw)/I(1), krnw = (1 - Swe)^2 (1 - I(Sw)/I(1)),
+    Swe = (Sw - Swi) / (1 - Swi)."""
+    sw, cum = _wetting_integrals(pc, shg)
+    swi = float(sw.min()) if swi is None else float(swi)
+    grid = np.linspace(0, 1, 101) if sw_grid is None else np.asarray(sw_grid, float)
+    i = np.interp(grid, sw, cum, left=0.0, right=cum[-1]) / cum[-1]
+    swe = np.clip((grid - swi) / (1 - swi), 0, 1)
+    return pd.DataFrame({"SW": grid, "KRW": swe ** 2 * i, "KRNW": (1 - swe) ** 2 * (1 - i)})
+
+
+def fit_brooks_corey(pc, shg, swi: float, s_max: float = 0.95) -> dict:
+    """Fit Pc = Pe Swe^(-1/lambda) by a straight line in log Pc against log Swe,
+    using points with 0.02 < Swe < s_max."""
+    pc, shg = _sorted_curve(pc, shg)
+    swe = ((1 - shg) - swi) / (1 - swi)
+    ok = (swe > 0.02) & (swe < s_max)
+    if ok.sum() < 3:
+        return {"pe": float("nan"), "lam": float("nan"), "r2": float("nan")}
+    slope, lpe = np.polyfit(np.log10(swe[ok]), np.log10(pc[ok]), 1)
+    y = np.log10(pc[ok])
+    pred = lpe + slope * np.log10(swe[ok])
+    r2 = 1 - np.sum((y - pred) ** 2) / np.sum((y - y.mean()) ** 2)
+    return {"pe": float(10 ** lpe), "lam": float(-1 / slope), "r2": float(r2)}
+
+
+def kr_brooks_corey(swi: float, lam: float, sw_grid=None) -> pd.DataFrame:
+    """Burdine's equations with a Brooks–Corey curve: krw = Swe^((2+3 lam)/lam),
+    krnw = (1 - Swe)^2 (1 - Swe^((2+lam)/lam))."""
+    grid = np.linspace(0, 1, 101) if sw_grid is None else np.asarray(sw_grid, float)
+    swe = np.clip((grid - swi) / (1 - swi), 0, 1)
+    return pd.DataFrame({"SW": grid, "KRW": swe ** ((2 + 3 * lam) / lam),
+                         "KRNW": (1 - swe) ** 2 * (1 - swe ** ((2 + lam) / lam))})
+
+
 # ----- Leverett J and saturation-height -------------------------------------------
 def leverett_j(pc, sc: float, k, phi):
     """J = 0.2166 Pc / (sigma cos theta) * sqrt(k / phi); Pc psi, k md, phi fraction."""
@@ -287,7 +449,8 @@ def normalise(df: pd.DataFrame) -> pd.DataFrame:
     return res
 
 
-def summarise(samples: pd.DataFrame, n_systems: int = 1, closure: dict | None = None) -> pd.DataFrame:
+def summarise(samples: pd.DataFrame, n_systems: int = 1, closure: dict | None = None,
+              purcell_lambda: float = 0.216) -> pd.DataFrame:
     """Fit each sample; one row per sample with Thomeer parameters, R35 and k estimates."""
     rows = []
     for name, g in samples.groupby("SAMPLE", sort=False):
@@ -303,7 +466,8 @@ def summarise(samples: pd.DataFrame, n_systems: int = 1, closure: dict | None = 
             f = None
         row = {"SAMPLE": name, "DEPTH": float(g["DEPTH"].iloc[0]) if "DEPTH" in g else np.nan,
                "PHI": phi, "K": float(g["K"].iloc[0]) if "K" in g else np.nan,
-               "R35": r_at_saturation(pc, shg), "K_SWANSON": swanson_k(pc, bv)}
+               "R35": r_at_saturation(pc, shg), "K_SWANSON": swanson_k(pc, bv),
+               "K_PURCELL": purcell_k(pc, shg, phi if np.isfinite(phi) else 1.0, purcell_lambda)}
         if f:
             pd1, g1, b1 = f["systems"][0]
             row.update(PD=pd1, G=g1, BV_INF=f["bv_total"], FIT_RMS=f["rms"],

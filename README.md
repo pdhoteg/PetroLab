@@ -20,7 +20,7 @@ covered by tests.
 | Permeability | Timur, Tixier, Coates; Swi from the Sw curve or a Buckles number; core calibration (multiplier or power law) | `PERM`, `SWI` |
 | Flow units | Winland R35 and pore-throat classes, RQI/FZI, Lorenz plot and coefficient, stratigraphic flow profile, flow units with storage and flow capacity | `R35`, `FZI`, `FLOW_UNIT` |
 | Multimineral | Weighted non-negative least squares of GR, RHOB, NPHI, DT, PEF (as U) and resistivity against an editable mineral and fluid library, volumes summing to one; modelled-vs-measured logs, misfit, and a synthetic check of which components the logs can resolve | `V_<COMPONENT>`, `PHI_MM`, `SW_MM`, `MM_MISFIT` |
-| MICP & Sw-height | Closure correction; Thomeer fit (one or two pore systems); pore-throat radius, R35 and size distribution; k from the curve (Thomeer, Swanson); lab to reservoir Pc and height above the free-water level; saturation-height on the log from Thomeer Pd and G tied to √(k/φ), or a Leverett J power law; a search for the free-water level that best matches log Sw | `SW_SHF`, `HAFWL` |
+| MICP & Sw-height | Closure correction; Thomeer fit (one or two pore systems); pore-throat radius, R35 and size distribution; k from the curve (Thomeer, Swanson, Purcell with its lithology factor calibrated to core); pore systems as a sum of GEV curves (ξ = 1 is Thomeer's hyperbola); drainage relative permeability (Purcell, Burdine, Brooks–Corey); lab to reservoir Pc and height above the free-water level; saturation-height on the log from Thomeer Pd and G tied to √(k/φ), or a Leverett J power law; a search for the free-water level that best matches log Sw | `SW_SHF`, `HAFWL` |
 | Pay summary | Vsh, φ and Sw cutoffs; net reservoir, net pay, HC pore thickness | `RES_FLAG`, `PAY_FLAG` |
 | Trajectory | Minimum-curvature survey; 3D path; TVD at log depths | `TVD` |
 
@@ -73,10 +73,9 @@ pytest
 
 ## Roadmap
 
-1. MICP extras: GEV fitting, Purcell/Burdine relative permeability
-2. TOC (Passey ΔlogR) and brittleness
-3. GR motifs and depositional environment
-4. Synthetic seismogram and AVO (Zoeppritz, Aki–Richards, Shuey)
-5. Pore pressure and fracture gradient (Eaton, Bowers)
-6. NMR T2 simulation
-7. Synthetic wells from SedArch3D volumes
+1. TOC (Passey ΔlogR) and brittleness
+2. GR motifs and depositional environment
+3. Synthetic seismogram and AVO (Zoeppritz, Aki–Richards, Shuey)
+4. Pore pressure and fracture gradient (Eaton, Bowers)
+5. NMR T2 simulation
+6. Synthetic wells from SedArch3D volumes

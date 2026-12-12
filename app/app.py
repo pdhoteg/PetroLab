@@ -872,6 +872,9 @@ with tabs[8]:
                        f"1 psi reservoir Pc = {micp.height(1.0, drho):.2f} m above the free-water level.")
 
         summ = micp.summarise(mdat, n_sys, closures)
+        purcell_lam = micp.fit_purcell_lambda(summ) if has_kphi else float("nan")
+        if np.isfinite(purcell_lam):          # lithology factor calibrated to core k
+            summ["K_PURCELL"] = summ["K_PURCELL"] * purcell_lam / 0.216
         g = mdat[mdat["SAMPLE"] == sel]
         pcc, shc = micp.closure_correct(g["PC"], g["SHG"], closures[sel])
         row = summ.set_index("SAMPLE").loc[sel]
@@ -930,15 +933,20 @@ with tabs[8]:
             c2.plotly_chart(fd, use_container_width=True)
 
             cols = [c for c in ["SAMPLE", "DEPTH", "PHI", "K", "PD", "G", "PD2", "G2", "BV_INF",
-                                "R35", "K_THOMEER", "K_SWANSON", "FIT_RMS"] if c in summ]
+                                "R35", "K_THOMEER", "K_SWANSON", "K_PURCELL", "FIT_RMS"] if c in summ]
             st.dataframe(summ[cols].style.format(precision=3), hide_index=True,
                          use_container_width=True, height=220)
             st.caption("PD in psi (air–mercury), BV_INF as a fraction of bulk volume, R35 in µm, "
-                       "K in md. K_THOMEER and K_SWANSON are permeability estimated from the curve.")
+                       "K in md. K_THOMEER, K_SWANSON and K_PURCELL are permeability estimated "
+                       "from the curve" + (f"; Purcell's lithology factor λ = {purcell_lam:.3f} is "
+                                           "calibrated to core k (Purcell's own value 0.216)."
+                                           if np.isfinite(purcell_lam) else
+                                           " (Purcell with λ = 0.216)."))
             if has_kphi:
                 c1, c2 = st.columns(2)
                 kx = go.Figure()
-                for col, nm, colr in [("K_THOMEER", "Thomeer", "#c44536"), ("K_SWANSON", "Swanson", "#2a6f97")]:
+                for col, nm, colr in [("K_THOMEER", "Thomeer", "#c44536"), ("K_SWANSON", "Swanson", "#2a6f97"),
+                                      ("K_PURCELL", "Purcell", "#e8a33d")]:
                     if col in summ:
                         kx.add_trace(go.Scatter(x=summ["K"], y=summ[col], mode="markers", name=nm,
                                                 text=summ["SAMPLE"],
@@ -963,6 +971,101 @@ with tabs[8]:
                 rx.update_layout(height=330, plot_bgcolor="white", margin=dict(t=30),
                                  title="R35: MICP against Winland", showlegend=False)
                 c2.plotly_chart(rx, use_container_width=True)
+
+        # ----- pore systems (GEV) and relative permeability for the selected sample ------
+        st.divider()
+        st.markdown(f"### {sel}: pore systems and relative permeability")
+        left, right = st.columns([1, 2.6])
+        with left:
+            n_gev = st.radio("GEV pore systems", [1, 2, 3], horizontal=True, key="gev_n",
+                             help="Mercury saturation against log Pc as a sum of generalised extreme "
+                                  "value curves. With shape ξ = 1 a GEV is exactly Thomeer's "
+                                  "hyperbola (G = σ, log Pd = μ − σ).")
+            kr_method = st.radio("Relative permeability", ["Burdine", "Purcell", "Brooks–Corey (Burdine)"],
+                                 key="kr_method")
+            swi_default = float(np.clip(1 - shc.max(), 0.0, 0.9))
+            swi_kr = st.number_input("Swi", value=round(swi_default, 3), min_value=0.0, max_value=0.95,
+                                     step=0.01, format="%.3f", key=f"kr_swi_{sel}",
+                                     help="Defaults to the water saturation at the highest lab pressure.")
+        try:
+            gfit = micp.fit_gev(pcc, shc, n_gev)
+        except (RuntimeError, ValueError):
+            gfit = None
+        bc = micp.fit_brooks_corey(pcc, shc, swi_kr)
+        if kr_method == "Burdine":
+            kr = micp.kr_burdine(pcc, shc, swi_kr)
+        elif kr_method == "Purcell":
+            kr = micp.kr_purcell(pcc, shc)
+        else:
+            kr = micp.kr_brooks_corey(swi_kr, bc["lam"]) if np.isfinite(bc["lam"]) else None
+        with left:
+            if gfit is not None:
+                comp = gfit["components"].rename(columns={
+                    "W": "Fraction", "MU": "μ (log psi)", "SIGMA": "σ", "XI": "ξ",
+                    "MODE_PC": "Mode Pc (psi)", "MODE_R": "Mode r (µm)"})
+                st.dataframe(comp.style.format(precision=3), hide_index=True, use_container_width=True)
+                st.caption(f"GEV fit RMS {gfit['rms']:.4f} in saturation.")
+            if np.isfinite(bc["lam"]):
+                st.caption(f"Brooks–Corey: Pe = {bc['pe']:.2f} psi, λ = {bc['lam']:.2f} "
+                           f"(R² {bc['r2']:.3f} in log–log).")
+        with right:
+            c1, c2, c3 = st.columns(3)
+            gx = go.Figure()
+            gx.add_trace(go.Scatter(x=pcc, y=shc, mode="markers", name="Data",
+                                    marker=dict(size=5, color="#2a6f97")))
+            palette = ["#c44536", "#e8a33d", "#6b8e5a"]
+            if gfit is not None:
+                grid = np.logspace(np.log10(pcc.min()), np.log10(pcc.max()), 300)
+                gx.add_trace(go.Scatter(x=grid, y=micp.gev_curve(grid, gfit["params"]), mode="lines",
+                                        name="GEV sum", line=dict(color="#222", width=2)))
+                if n_gev > 1:
+                    for i, prm in enumerate(gfit["params"]):
+                        gx.add_trace(go.Scatter(x=grid, y=micp.gev_curve(grid, [prm]), mode="lines",
+                                                name=f"System {i + 1}",
+                                                line=dict(color=palette[i], dash="dot")))
+            gx.update_xaxes(type="log", title="Pc air–mercury (psi)", dtick=1)
+            gx.update_yaxes(title="SHg (fraction of pore volume)", range=[0, 1])
+            gx.update_layout(height=380, plot_bgcolor="white", margin=dict(t=30),
+                             title="GEV fit", legend=dict(orientation="h", y=-0.25))
+            c1.plotly_chart(gx, use_container_width=True)
+
+            dx = go.Figure()
+            lp = np.log10(pcc)
+            dens = np.diff(shc) / np.diff(lp)
+            dx.add_trace(go.Bar(x=10 ** ((lp[1:] + lp[:-1]) / 2), y=np.clip(dens, 0, None),
+                                marker_color="#bcd2e0", name="Data", width=None))
+            if gfit is not None:
+                xg = np.linspace(lp.min(), lp.max(), 300)
+                tot = np.zeros_like(xg)
+                for i, (w, m, s_, k_) in enumerate(gfit["params"]):
+                    f_ = w * micp.gev_pdf(xg, m, s_, k_)
+                    tot += f_
+                    if n_gev > 1:
+                        dx.add_trace(go.Scatter(x=10 ** xg, y=f_, mode="lines", name=f"System {i + 1}",
+                                                line=dict(color=palette[i], dash="dot")))
+                dx.add_trace(go.Scatter(x=10 ** xg, y=tot, mode="lines", name="GEV sum",
+                                        line=dict(color="#222", width=2)))
+            dx.update_xaxes(type="log", title="Pc air–mercury (psi)", dtick=1)
+            dx.update_yaxes(title="dSHg / dlog Pc")
+            dx.update_layout(height=380, plot_bgcolor="white", margin=dict(t=30),
+                             title="Pore-system density", legend=dict(orientation="h", y=-0.25))
+            c2.plotly_chart(dx, use_container_width=True)
+
+            kx2 = go.Figure()
+            if kr is not None:
+                kx2.add_trace(go.Scatter(x=kr["SW"], y=kr["KRW"], mode="lines", name="krw (water)",
+                                         line=dict(color="#2a6f97", width=2)))
+                kx2.add_trace(go.Scatter(x=kr["SW"], y=kr["KRNW"], mode="lines",
+                                         name="krnw (hydrocarbon)", line=dict(color="#c44536", width=2)))
+            kx2.add_vline(x=swi_kr, line_dash="dot", line_color="#888", annotation_text="Swi")
+            kx2.update_xaxes(range=[0, 1], title="Sw")
+            kx2.update_yaxes(range=[0, 1], title="kr")
+            kx2.update_layout(height=380, plot_bgcolor="white", margin=dict(t=30),
+                              title="Drainage kr", legend=dict(orientation="h", y=-0.25))
+            c3.plotly_chart(kx2, use_container_width=True)
+            st.caption("Drainage curves for hydrocarbon displacing water, from the pore-throat sizes "
+                       "the mercury curve implies (capillary-tube models). Use them as a first estimate "
+                       "where there are no special core analysis measurements.")
 
         # ----- saturation-height ----------------------------------------------------
         st.divider()
