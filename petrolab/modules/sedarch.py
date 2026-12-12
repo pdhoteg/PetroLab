@@ -269,15 +269,26 @@ class Result:
         return (dx * math.cos(a) - dy * math.sin(a)) / self.cellside, \
             (dx * math.sin(a) + dy * math.cos(a)) / self.cellside
 
-    def horizons(self) -> np.ndarray:
-        """Surfaces as they lie at the end of the run, eroded (n, nx, ny)"""
+    def surfaces(self) -> np.ndarray:
+        """Each step's surface where it lies at the end of the run, before
+        erosion: plus the last step's tectonics, less the compaction shift
+        (n, nx, ny)"""
         s = self.surface.copy()
         if "TECTONICS" in self.maps:
             s = s + np.nan_to_num(self.maps["TECTONICS"][-1])
         shift = self.volumes.get("HORIZON_SHIFT")
         if shift is not None and shift.shape == s.shape:
             s = s - np.nan_to_num(shift)
-        return eroded(s)
+        return s
+
+    @property
+    def moved(self) -> bool:
+        """True when tectonics or compaction moved the surfaces after they formed"""
+        return "TECTONICS" in self.maps or "HORIZON_SHIFT" in self.volumes
+
+    def horizons(self) -> np.ndarray:
+        """Surfaces as they lie at the end of the run, eroded (n, nx, ny)"""
+        return eroded(self.surfaces())
 
     def thickness(self) -> np.ndarray:
         """Total preserved deposit (nx, ny)"""
@@ -603,8 +614,11 @@ def compact(col: pd.DataFrame, seds: list[str], lithology: dict[str, str], buria
         if k in ("DEPTH", "PHIT", "ELEV"):
             continue
         v = col[k].to_numpy(float)
-        out[k] = v[idx] if k in CLASS_MAPS or k in ("TIME", "BASEMENT") else \
-            np.interp(grid, mid, v, left=np.nan, right=np.nan)
+        if k in CLASS_MAPS or k in ("TIME", "BASEMENT"):
+            out[k] = v[idx]
+        else:  # next to a gap (e.g. the deposit's base) keep the interval's value
+            w = np.interp(grid, mid, v)
+            out[k] = np.where(np.isfinite(w), w, v[idx])
     return pd.DataFrame(out)
 
 

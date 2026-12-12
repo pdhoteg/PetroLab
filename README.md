@@ -29,6 +29,7 @@ covered by tests.
 | Pore pressure | Overburden from density (mudline ramp above the log); shale picks from GR or Vsh; normal compaction trends for sonic and resistivity; Eaton (sonic, resistivity) and Bowers (virgin curve fitted, optional unloading); fracture gradient by Eaton (ν) or Matthews–Kelly (K0); EMW or pressure; RFT and LOT points compared | `SV`, `PP`, `PP_EMW`, `FG` |
 | Seismic & AVO | Time–depth from the sonic; logs to time; Ricker or Ormsby wavelet; reflectivity and synthetic; angle gather; AVO at any interface by exact Zoeppritz, Aki–Richards and Shuey (2 and 3 term), critical angle, class I–IV; Gassmann substitution of the lower layer; intercept–gradient crossplot | — |
 | SedArch wells | Virtual wells through a SedArch_v1 result or SedArchPostPro_v1 output; see below | a new well |
+| Stratigraphy | The views of Sylvester, Straub & Covault (2024) for a SedArch model, all at one time step: map of the surface or deposit with the shoreline; section along x or y coloured by age or facies (topset, foreset, deep by water depth at deposition), with erosion surfaces, optionally flattened; Barrell plot of the elevation history at a probe with its preserved column and the share of time in deposition, erosion, vacuity and stasis; Wheeler diagram along the section | — |
 
 The settings each module used are stored on the well (`well.params`) and the
 curve inventory shows which module made each curve. Export the whole well as
@@ -85,6 +86,55 @@ as LAS.
 SedArchPostPro_v1 (61 × 41 nodes, 101 steps, 4 sediment types).
 `examples/sedarch_dispersion_wells.xyz` is the `wells` table that PostPro
 wrote for it.
+
+`examples/sedarch_source_rock_rockprops.gridb` is rockprops output with
+porosity and TOC. It comes from SedArch_v1's silled-basin source-rock example
+(44), in which organic-rich clay and ooze settle in a basin whose water below
+the sills is anoxic. A strip across the model (x nodes 20–159, y nodes 45–55:
+140 × 11 nodes, 51 steps) was taken with PostPro's `crop`. Then `rockprops`
+added POR, PERMH and PERMV, using the parameters in
+`examples/sedarch_source_rock_rockprops_parm.toml`:
+
+| | Sand (SED1) | Clay (SED2) | Ooze (SED3) |
+|---|---|---|---|
+| Porosity at deposition / 1000 m | 0.42 / 0.32 | 0.65 / 0.35 | 0.70 / 0.45 |
+| Permeability at deposition / 1000 m (mD) | 2000 / 500 | 0.5 / 0.005 | 20 / 1 |
+| kh/kv | 2 | 10 | 5 |
+
+```bash
+python -m sedarchpostpro crop result.gridb crop.gridb 20 159 45 55
+python -m sedarchpostpro rockprops crop.gridb sedarch_source_rock_rockprops_parm.toml sedarch_source_rock_rockprops.gridb
+```
+
+Its default wells cross the model at y = 5000 m:
+
+- **W1, x = 4000 m:** the oxic shelf, with about 2–4 wt % TOC.
+- **W2, x = 9000 m:** the anoxic basin, with 6–7 wt % TOC, a source rock with
+  a low density and a high GR.
+- **W3, x = 14800 m:** the open water beyond the sill, with 0.6 wt % TOC.
+
+## Stratigraphy in space and time
+
+The Stratigraphy tab follows Sylvester, Straub & Covault (2024), *The
+stratigraphic record in space and time*, Earth-Science Reviews 250, 104706,
+and their [stratigraph app](https://zsylvester.github.io/stratigraph-app/).
+`petrolab.modules.stratigraphy` implements their definitions from scratch
+for any stack of surfaces (time on axis 0):
+
+- **Stratigraphy:** each surface is cut by every later one.
+- **Resolution:** an elevation history is held until it moves by at least a
+  resolution, so smaller changes count as stasis.
+- **Step classes:** each step is deposition (the surface rose), erosion
+  (fell) or stasis (held). Deposition that later erosion removed entirely is
+  vacuity.
+- **Wheeler diagram:** each deposition step shows its preserved thickness,
+  and each erosion step the thickness removed.
+- **Facies:** set by water depth when a layer formed, with the depth limits
+  chosen in the tab.
+
+On the bundled deltaic model, the middle of the shelf keeps 8 % of the time
+as deposition and loses 59 % as vacuity to the two falls of sea level. The
+anoxic basin of the source-rock model keeps all of it.
 
 ## Install and run
 

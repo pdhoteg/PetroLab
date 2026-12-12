@@ -15,9 +15,13 @@ from ui import layout
 EXAMPLES = Path(__file__).resolve().parents[2] / "examples"
 MODEL = EXAMPLES / "sedarch_dispersion.gridb"
 WELLS = EXAMPLES / "sedarch_dispersion_wells.xyz"
+SOURCE_ROCK = EXAMPLES / "sedarch_source_rock_rockprops.gridb"
 SED_COLORS = ["#e8c547", "#d08c3a", "#8fb05a", "#4f6d3a", "#5fa8d3", "#8d6cab", "#c44536"]
-SOURCES = ("Bundled example model", "Bundled PostPro well table", "Upload a model (.gridb, .grid)",
+SOURCES = ("Example: deltaic dispersion model", "Example: source rock, rockprops (POR, TOC)",
+           "Example: PostPro well table (dispersion)", "Upload a model (.gridb, .grid)",
            "Upload a PostPro well table (.xyz)")
+# default wells (world x, y) for the source-rock example: oxic shelf, anoxic basin, open water
+SOURCE_ROCK_WELLS = [(4000.0, 5000.0), (9000.0, 5000.0), (14800.0, 5000.0)]
 
 
 @st.cache_data(show_spinner="Reading the SedArch model…", max_entries=3)
@@ -71,14 +75,18 @@ def render(well, zmask, top, base, set_well):
     left, right = st.columns([1, 2.8])
     with left:
         src = st.selectbox("Source", SOURCES, key="sa_src")
+        sk = SOURCES.index(src)  # widgets per source: each has its own sediments and coordinates
         model, table, data = None, None, b""
         try:
             if src == SOURCES[0]:
                 data = MODEL.read_bytes()
                 model = _model(data)
             elif src == SOURCES[1]:
-                table = _xyz(WELLS.read_bytes())
+                data = SOURCE_ROCK.read_bytes()
+                model = _model(data)
             elif src == SOURCES[2]:
+                table = _xyz(WELLS.read_bytes())
+            elif src == SOURCES[3]:
                 up = st.file_uploader("SedArch_v1 result or PostPro model", type=["gridb", "grid"],
                                       key="sa_upm")
                 if up is None:
@@ -123,7 +131,7 @@ def render(well, zmask, top, base, set_well):
         for k, s in enumerate(names):
             lab = f"{s} ({diam[k]:g} mm)" if diam is not None and len(diam) == len(names) else s
             lith[s] = st.selectbox(lab, sa.LITHOLOGIES, index=sa.LITHOLOGIES.index(dflt[s]),
-                                   key=f"sa_l_{s}")
+                                   key=f"sa_l_{s}_{sk}")
         c1, c2 = st.columns(2)
         burial = c1.number_input("Burial of the model top (m)", 0.0, 6000.0, 2000.0, 50.0,
                                  key="sa_bur")
@@ -142,6 +150,8 @@ def render(well, zmask, top, base, set_well):
             defaults = []
             if src == SOURCES[0]:
                 defaults = [(w["x"], w["y"]) for w in _xyz(WELLS.read_bytes()).values()]
+            elif src == SOURCES[1]:
+                defaults = list(SOURCE_ROCK_WELLS)
             th = model.thickness()
             i0, j0 = np.unravel_index(np.nanargmax(th), th.shape)
             mid = (model.nx // 2, model.ny // 2)
@@ -149,10 +159,10 @@ def render(well, zmask, top, base, set_well):
                 defaults.append(tuple(float(v) for v in model.to_world(*ij)))
             for k, (dx, dy) in enumerate(defaults[:3]):
                 c1, c2, c3 = st.columns([0.6, 1, 1])
-                on = c1.checkbox(f"W{k + 1}", k < 2, key=f"sa_on{k}")
-                x = c2.number_input("x", value=float(dx), step=model.cellside, key=f"sa_x{k}",
+                on = c1.checkbox(f"W{k + 1}", k < 2 or src == SOURCES[1], key=f"sa_on{k}_{sk}")
+                x = c2.number_input("x", value=float(dx), step=model.cellside, key=f"sa_x{k}_{sk}",
                                     label_visibility="collapsed")
-                y = c3.number_input("y", value=float(dy), step=model.cellside, key=f"sa_y{k}",
+                y = c3.number_input("y", value=float(dy), step=model.cellside, key=f"sa_y{k}_{sk}",
                                     label_visibility="collapsed")
                 if on:
                     picks.append((f"W{k + 1}", x, y))
@@ -187,8 +197,10 @@ def render(well, zmask, top, base, set_well):
             if model.rotation == 0:
                 mp = go.Figure(go.Heatmap(x=gx[:, 0], y=gy[0], z=th.T, colorscale="YlOrBr",
                                           colorbar=dict(title="m")))
-                mp.update_yaxes(scaleanchor="x", constrain="domain")
-                mp.update_xaxes(constrain="domain")
+                ext = (np.ptp(gx) + model.cellside) / (np.ptp(gy) + model.cellside)
+                if 0.25 <= ext <= 4:  # true aspect, unless a long strip would become a line
+                    mp.update_yaxes(scaleanchor="x", constrain="domain")
+                    mp.update_xaxes(constrain="domain")
             else:
                 mp = go.Figure(go.Scatter(x=gx.ravel(), y=gy.ravel(), mode="markers",
                                           marker=dict(color=th.ravel(), colorscale="YlOrBr",

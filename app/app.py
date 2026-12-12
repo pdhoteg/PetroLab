@@ -152,7 +152,7 @@ zmask = well.interval(top, base)
 tabs = st.tabs(["Logs", "Shale volume", "Density porosity", "Formation water",
                 "Archie Sw", "Multimineral", "Permeability", "Flow units", "MICP & Sw-height",
                 "Pay summary", "Trajectory", "NMR", "TOC & brittleness", "GR motifs",
-                "Pore pressure", "Seismic & AVO", "SedArch wells"])
+                "Pore pressure", "Seismic & AVO", "SedArch wells", "Stratigraphy"])
 
 # ----- Logs ----------------------------------------------------------------------
 with tabs[0]:
@@ -1303,7 +1303,7 @@ with tabs[10]:
 # ----- the later modules, one file each in app/tabs ---------------------------------
 for tab, render in zip(tabs[11:], (extra.nmr.render, extra.toc.render, extra.motifs.render,
                                    extra.pressure.render, extra.seismic.render,
-                                   extra.sedarch.render)):
+                                   extra.sedarch.render, extra.stratigraphy.render)):
     with tab:
         render(well, zmask, top, base, set_well)
 

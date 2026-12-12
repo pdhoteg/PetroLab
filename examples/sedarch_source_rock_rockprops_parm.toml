@@ -1,0 +1,23 @@
+# Porosity and permeability of each pure sediment type for rockprops,
+# for the silled-basin source rock example of SedArch_v1 (SED1, SED2, SED3).
+
+[[sediment]]  # SED1: sand, 0.25 mm
+porosity_0 = 0.42  # porosity (fraction) at deposition
+porosity_1000 = 0.32  # porosity (fraction) at 1000 m
+perm_0 = 2000  # horiz. permeability (mD) at deposition
+perm_1000 = 500  # horiz. permeability (mD) at 1000 m
+perm_ratio = 2  # permeability ratio (hor/vert) after burial
+
+[[sediment]]  # SED2: hemipelagic clay, 0.004 mm
+porosity_0 = 0.65
+porosity_1000 = 0.35
+perm_0 = 0.5
+perm_1000 = 0.005
+perm_ratio = 10
+
+[[sediment]]  # SED3: pelagic ooze, 0.03 mm
+porosity_0 = 0.70
+porosity_1000 = 0.45
+perm_0 = 20
+perm_1000 = 1
+perm_ratio = 5

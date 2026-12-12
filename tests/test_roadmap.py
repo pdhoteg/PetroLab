@@ -331,3 +331,25 @@ def test_sedarch_example_and_postpro_wells():
     assert np.nanmean(w1["GR"][vsh > 0.7]) > np.nanmean(w1["GR"][vsh < 0.2]) + 50
     xw = sa.make_well(sa.layers_from_xyz(wells[1]), lith, 0.25, 1000.0)
     assert xw.find("gr") == "GR" and "F_SED1" in xw
+
+
+def test_sedarch_source_rock_rockprops_example():
+    from petrolab.modules import sedarch as sa
+    r = sa.read_result(EXAMPLES / "sedarch_source_rock_rockprops.gridb")
+    assert (r.nsteps, r.nx, r.ny) == (51, 140, 11)
+    assert {"POR", "PERMH", "PERMV", "TOC_MAP", "OXYGEN_MAP"} <= set(r.maps)
+    lith = sa.default_lithologies(r.sed_names, r.diameters)
+    toc = {}
+    for name, x in (("shelf", 4000.0), ("basin", 9000.0), ("open", 14800.0)):
+        lay = sa.layers_at(r, x, 5000.0)
+        w0 = sa.make_well(lay, lith, 0.25, burial=0.0, noise=False, compaction=False)
+        ok = np.isfinite(w0["AGE"])
+        # uncompacted, the well's porosity is rockprops' POR (thickness-weighted)
+        tab = lay.table()
+        por = (tab["POR"] * tab["THICKNESS"]).sum() / tab["THICKNESS"].sum()
+        assert np.mean(w0["PHIT_TRUE"][ok]) == pytest.approx(por, abs=0.01)
+        w = sa.make_well(lay, lith, 0.25, burial=2500.0, noise=False)
+        ok = np.isfinite(w["AGE"])
+        assert np.isfinite(w["F_SED1"][ok]).all()          # no gap at the compacted base
+        toc[name] = np.mean(w["TOC_TRUE"][ok])
+    assert toc["basin"] > 5 > toc["shelf"] > 1 > toc["open"]    # anoxic basin is the source rock
