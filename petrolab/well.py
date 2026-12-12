@@ -29,7 +29,8 @@ ALIASES: dict[str, list[str]] = {
     "vsh": ["VSH", "VCL", "VSHALE", "V_SHALE"],
     "phi": ["PHIE", "PHIT", "PHID", "PHI", "POR", "PHI_MM"],
     "sw": ["SW", "SWT", "SWE", "SW_MM", "SW_SHF"],
-    "perm": ["PERM", "KLOG", "K", "PERMEABILITY", "KINT"],
+    "perm": ["PERM", "KLOG", "K", "PERMEABILITY", "KINT", "KSDR", "KTIM"],
+    "toc": ["TOC", "TOC_PASSEY", "TOC_DENS"],
 }
 
 
@@ -53,6 +54,7 @@ class Well:
     survey: pd.DataFrame | None = None                       # MD, INC, AZI (+ TVD...)
     core: pd.DataFrame | None = None                         # DEPTH, PHI, K at plug depths
     micp: pd.DataFrame | None = None                         # SAMPLE, PC, SHG (+ DEPTH, PHI, K)
+    pressure: pd.DataFrame | None = None                     # DEPTH (TVD), KIND, PRESSURE (MPa)
 
     # ----- access ---------------------------------------------------------
     def __getitem__(self, mnemonic: str) -> np.ndarray:

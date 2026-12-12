@@ -170,11 +170,139 @@ def build_micp(seed: int = 7, n_plugs: int = 12, with_truth: bool = False):
     return (df, pd.DataFrame(truth)) if with_truth else df
 
 
+# ----- SYNTH-2: a deep vertical well with a source rock, a gas sand and overpressure --
+DEEP_TOP, DEEP_BASE, DEEP_STEP = 1000.0, 3600.0, 0.5
+Z_OP = 2850.0                   # top of overpressure (undercompaction)
+SR_TOP, SR_BASE, SR_LOM = 2300.0, 2380.0, 10.0
+GAS_SAND = (2050.0, 2080.0)
+RW_DEEP = 0.05
+BOWERS_A, BOWERS_B, BOWERS_V0 = 12.0, 0.75, 5000.0
+DEEP_SANDS = [(1150, 1180, "cylinder"), (1420, 1450, "funnel"), (1700, 1735, "bell"),
+              (GAS_SAND[0], GAS_SAND[1], "cylinder"), (2560, 2590, "funnel"),
+              (3300, 3330, "cylinder")]
+
+
+def deep_truth(seed: int = 11) -> dict:
+    """True rock and pressure on a 0.5 m grid from surface to TD."""
+    from petrolab.modules import elastic, pressure, toc as tocm
+    rng = np.random.default_rng(seed)
+    z = np.round(np.arange(0.0, DEEP_BASE + 1e-9, DEEP_STEP), 2)
+    vsh = np.full_like(z, 0.8)
+    for top, base, kind in DEEP_SANDS:
+        m = (z >= top) & (z <= base)
+        x = (z[m] - top) / (base - top)
+        vsh[m] = {"funnel": 0.08 + 0.45 * x, "bell": 0.08 + 0.45 * (1 - x)}.get(kind, 0.10)
+    sr = (z >= SR_TOP) & (z <= SR_BASE)
+    gas = (z >= GAS_SAND[0]) & (z <= GAS_SAND[1])
+    vsh[sr] = 0.55
+    vsh = np.clip(vsh + rng.normal(0, 0.025, z.size), 0, 1)
+    toc_true = np.zeros_like(z)
+    xs = (z[sr] - SR_TOP) / (SR_BASE - SR_TOP)
+    toc_true[sr] = np.clip(2.0 + 3.0 * np.sin(np.pi * xs) + rng.normal(0, 0.3, xs.size), 0.5, None)
+
+    ph = pressure.hydrostatic(z)
+    sv = 2.3 * pressure.G * z
+    for _ in range(6):                            # density depends on stress; iterate
+        sig_n = sv - ph
+        s_op = np.interp(Z_OP, z, sig_n)
+        sig = np.where(z < Z_OP, sig_n, s_op + 0.15 * (sig_n - s_op))
+        phi_sh = 0.55 * np.exp(-0.034 * sig)
+        phi_sd = 0.38 * np.exp(-0.02 * sig)
+        phi_sd = np.where(gas, 1.25 * phi_sd, phi_sd)      # the gas sand is the best rock
+        phi = vsh * phi_sh + (1 - vsh) * phi_sd
+        rho_g = 2.65 * (1 - vsh) + 2.72 * vsh
+        rho = rho_g * (1 - phi) + 1.03 * phi
+        vk = tocm.kerogen_volume(toc_true, rho)
+        rho = rho - vk * (rho - 1.25)
+        sv = np.concatenate(([0.0], np.cumsum(pressure.G * 0.5 * (rho[1:] + rho[:-1]) * np.diff(z))))
+    pp = sv - sig
+    return dict(z=z, vsh=vsh, toc=toc_true, sig=sig, phi=phi, phi_sh=phi_sh, phi_sd=phi_sd,
+                rho=rho, sv=sv, ph=ph, pp=pp, rng=rng)
+
+
+def build_deep(seed: int = 11, with_truth: bool = False):
+    """SYNTH-2: 1000-3600 m vertical well. Overpressure from undercompaction
+    below Z_OP (shale porosity frozen), a source rock with TOC 2-5 wt % and
+    maturity LOM 10 at SR_TOP-SR_BASE, a gas sand at GAS_SAND, shales whose
+    velocity follows Bowers' virgin curve exactly."""
+    from petrolab.modules import elastic
+    t = deep_truth(seed)
+    rng = t["rng"]
+    z, vsh, sig, toc_true = t["z"], t["vsh"], t["sig"], t["toc"]
+    # Shale: Bowers velocity; sand: Han (1986) brine-sand lines, 5 % clay.
+    v_sh = (BOWERS_V0 + BOWERS_A * (sig * 145.0377) ** BOWERS_B) * 0.3048
+    vs_sh = elastic.vs_estimate(v_sh, "Mudrock (Castagna)")
+    v_sd = (5.59 - 6.93 * t["phi_sd"] - 2.18 * 0.05) * 1e3
+    vs_sd = (3.52 - 4.91 * t["phi_sd"] - 1.89 * 0.05) * 1e3
+    dt = vsh * elastic.slowness(v_sh) + (1 - vsh) * elastic.slowness(v_sd)
+    dts = vsh * elastic.slowness(vs_sh) + (1 - vsh) * elastic.slowness(vs_sd)
+    rho, phi = t["rho"].copy(), t["phi"].copy()
+    nphi = phi + 0.25 * vsh
+    rt = 1.0 / (vsh / (0.12 / t["phi_sh"] ** 1.8) + (1 - vsh) * t["phi_sd"] ** 2 / RW_DEEP)
+    gr = 30 + 110 * vsh
+    # Source rock: Passey's delta log R split 40 % sonic, 60 % resistivity;
+    # stiffer, quartz-rich frame (sandstone Vs line).
+    sr = toc_true > 0
+    dlogr = toc_true / 10 ** (2.297 - 0.1688 * SR_LOM)
+    dt = dt + np.where(sr, 0.4 * dlogr / 0.02, 0.0)
+    rt = rt * 10 ** np.where(sr, 0.6 * dlogr, 0.0)
+    dts = np.where(sr, elastic.slowness(elastic.vs_estimate(elastic.velocity(dt), "Sandstone")), dts)
+    gr = gr + 12.0 * toc_true
+    # Gas sand: Gassmann from brine to 85 % gas.
+    gas = (z >= GAS_SAND[0]) & (z <= GAS_SAND[1])
+    sw_g = 0.15
+    kfl = elastic.wood([sw_g, 1 - sw_g], [elastic.FLUIDS["Brine"][0], elastic.FLUIDS["Gas"][0]])
+    rfl = sw_g * 1.03 + (1 - sw_g) * elastic.FLUIDS["Gas"][1]
+    vp2, vs2, rho2 = elastic.fluid_substitute(
+        elastic.velocity(dt[gas]), elastic.velocity(dts[gas]), rho[gas], phi[gas],
+        elastic.MINERALS["Quartz"][0], (elastic.FLUIDS["Brine"][0], 1.03), (kfl, rfl))
+    dt[gas], dts[gas], rho[gas] = elastic.slowness(vp2), elastic.slowness(vs2), rho2
+    nphi[gas] = phi[gas] * (sw_g + 0.4 * (1 - sw_g)) + 0.25 * vsh[gas]
+    rt[gas] = RW_DEEP / (t["phi_sd"][gas] ** 2 * sw_g ** 2)
+    pef = 1.81 * (1 - vsh) + 3.4 * vsh
+
+    log = (z >= DEEP_TOP) & (z <= DEEP_BASE)
+    n = int(log.sum())
+    noise = lambda s: rng.normal(0, s, n)      # noqa: E731
+    well = Well("SYNTH-2", z[log], "m")
+    well.add_curve("GR", gr[log] + noise(3), "gAPI", "Gamma ray")
+    well.add_curve("RHOB", rho[log] + noise(0.01), "g/cc", "Bulk density")
+    well.add_curve("NPHI", nphi[log] + noise(0.01), "v/v", "Neutron porosity (sandstone)")
+    well.add_curve("DT", dt[log] + noise(0.8), "us/ft", "Compressional slowness")
+    well.add_curve("DTS", dts[log] + noise(1.5), "us/ft", "Shear slowness")
+    well.add_curve("PEF", pef[log] + noise(0.1), "b/e", "Photoelectric factor")
+    well.add_curve("RT", rt[log] * np.exp(noise(0.05)), "ohm.m", "Deep resistivity")
+    if with_truth:
+        tr = {k: v[log] for k, v in t.items() if isinstance(v, np.ndarray)}
+        return well, tr
+    return well
+
+
+def build_pressure(seed: int = 11) -> pd.DataFrame:
+    """Formation pressure tests in the sands and leak-off tests at casing
+    shoes (Eaton fracture pressure, Poisson's ratio 0.3 in shale)."""
+    from petrolab.modules import pressure
+    t = deep_truth(seed)
+    rng = np.random.default_rng(seed + 300)
+    rows = []
+    for top, base, _ in DEEP_SANDS:
+        for d in np.linspace(top + 3, base - 3, 3):
+            p = float(np.interp(d, t["z"], t["pp"])) + rng.normal(0, 0.05)
+            rows.append({"DEPTH": round(float(d), 1), "KIND": "RFT", "PRESSURE": round(p, 2)})
+    for d in (1300.0, 2000.0, 2840.0, 3200.0):
+        pp, sv = (float(np.interp(d, t["z"], t[k])) for k in ("pp", "sv"))
+        lot = pressure.frac_eaton(pp, sv, 0.3) + rng.normal(0, 0.3)
+        rows.append({"DEPTH": d, "KIND": "LOT", "PRESSURE": round(float(lot), 2)})
+    return pd.DataFrame(rows)
+
+
 if __name__ == "__main__":
     well, survey = build()
     well.to_las(HERE / "synthetic_well.las")
     survey.to_csv(HERE / "synthetic_survey.csv", index=False)
     build_core().to_csv(HERE / "synthetic_core.csv", index=False)
     build_micp().to_csv(HERE / "synthetic_micp.csv", index=False)
-    print("wrote synthetic_well.las, synthetic_survey.csv, synthetic_core.csv and "
-          "synthetic_micp.csv in", HERE)
+    build_deep().to_las(HERE / "synthetic_deep.las")
+    build_pressure().to_csv(HERE / "synthetic_pressure.csv", index=False)
+    print("wrote synthetic_well.las, synthetic_survey.csv, synthetic_core.csv, "
+          "synthetic_micp.csv, synthetic_deep.las and synthetic_pressure.csv in", HERE)

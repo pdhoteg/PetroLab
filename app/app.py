@@ -27,14 +27,26 @@ from petrolab.modules import multimineral as mm  # noqa: E402
 from petrolab.modules import permeability as perm  # noqa: E402
 from petrolab.plots import crossplot, log_plot  # noqa: E402
 
+sys.path.insert(0, str(ROOT / "app"))
+from ui import curve_select, save_curve, zmean  # noqa: E402
+import tabs as extra  # noqa: E402
+
 st.set_page_config(page_title="PetroLab", layout="wide")
 if "_flash" in st.session_state:          # message from a save in the previous run
     st.toast(st.session_state.pop("_flash"))
 
 
 # ----- well state --------------------------------------------------------------
-def load_sample() -> tuple[Well, pd.DataFrame]:
-    from make_synthetic import build, build_core, build_micp
+SAMPLES = {"SYNTH-1: sand-shale oil reservoir": "1",
+           "SYNTH-2: deep well, source rock, gas sand, overpressure": "2"}
+
+
+def load_sample(which: str = "1") -> tuple[Well, pd.DataFrame | None]:
+    from make_synthetic import build, build_core, build_deep, build_micp, build_pressure
+    if which == "2":
+        well = build_deep()
+        well.pressure = build_pressure()
+        return well, None
     well, srv = build()
     well.core = build_core()
     well.micp = build_micp()
@@ -51,26 +63,6 @@ def set_well(well: Well, srv: pd.DataFrame | None = None) -> None:
     st.session_state.pop("zone", None)
 
 
-def save_curve(well: Well, mnemonic: str, values, unit: str, descr: str, module: str,
-               params: dict) -> None:
-    well.add_curve(mnemonic, values, unit, descr, module)
-    well.params[module] = params
-    # Tabs drawn earlier in this run (Logs, the curve list) still show the old
-    # well, so the end of the script reruns once and the toast shows then.
-    st.session_state["_saved"] = f"Saved {mnemonic} to the well"
-
-
-def curve_select(well: Well, label: str, kind: str, key: str, prefer: str | None = None):
-    options = well.candidates(kind)
-    if prefer and prefer in options:
-        options.remove(prefer)
-        options.insert(0, prefer)
-    if not options:
-        st.warning(f"No curves in the well for {label}.")
-        return None
-    return st.selectbox(label, options, key=key)
-
-
 def well_bytes(well: Well, suffix: str) -> bytes:
     with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as f:
         path = Path(f.name)
@@ -80,19 +72,15 @@ def well_bytes(well: Well, suffix: str) -> bytes:
     return data
 
 
-def zmean(x, mask):
-    x = np.asarray(x, float)[mask]
-    return float(np.nanmean(x)) if np.isfinite(x).any() else float("nan")
-
-
 # ----- sidebar: load, zone, inventory, export -------------------------------------
 with st.sidebar:
     st.title("PetroLab")
     st.caption("One well, shared by every module.")
     source = st.radio("Load a well", ["Sample well", "LAS file", "CSV file"], horizontal=True)
     if source == "Sample well":
+        which = st.selectbox("Sample", list(SAMPLES), label_visibility="collapsed")
         if st.button("Load sample well", use_container_width=True):
-            set_well(*load_sample())
+            set_well(*load_sample(SAMPLES[which]))
     elif source == "LAS file":
         up = st.file_uploader("LAS 2.0 file", type=["las", "LAS"])
         if up is not None and st.button("Load LAS", use_container_width=True):
@@ -163,7 +151,8 @@ zmask = well.interval(top, base)
 
 tabs = st.tabs(["Logs", "Shale volume", "Density porosity", "Formation water",
                 "Archie Sw", "Multimineral", "Permeability", "Flow units", "MICP & Sw-height",
-                "Pay summary", "Trajectory"])
+                "Pay summary", "Trajectory", "NMR", "TOC & brittleness", "GR motifs",
+                "Pore pressure", "Seismic & AVO", "SedArch wells"])
 
 # ----- Logs ----------------------------------------------------------------------
 with tabs[0]:
@@ -209,7 +198,7 @@ with tabs[1]:
                                plot_bgcolor="white")
             c2.plotly_chart(hist, use_container_width=True)
             m = zmask
-            prof = go.Figure([go.Scattergl(x=results[k]["vsh"][m], y=well.depth[m], name=vsh.LABELS[k],
+            prof = go.Figure([go.Scatter(x=results[k]["vsh"][m], y=well.depth[m], name=vsh.LABELS[k],
                                            mode="lines", line=dict(width=1)) for k in vsh.MODELS])
             prof.add_vline(x=cutoff, line_dash="dot")
             prof.update_yaxes(autorange="reversed", title=f"Depth ({well.depth_unit})")
@@ -358,7 +347,7 @@ with tabs[4]:
                              xaxis_range=[np.log10(0.01), np.log10(0.5)],
                              yaxis_range=[np.log10(0.1), np.log10(1000)])
             c1.plotly_chart(pk, use_container_width=True)
-            prof = go.Figure([go.Scattergl(x=sw[zmask], y=well.depth[zmask], name="Sw",
+            prof = go.Figure([go.Scatter(x=sw[zmask], y=well.depth[zmask], name="Sw",
                                            line=dict(color="#2a6f97", width=1))])
             prof.update_yaxes(autorange="reversed", title=f"Depth ({well.depth_unit})")
             prof.update_layout(height=460, xaxis_title="Sw (v/v)", xaxis_range=[0, 1],
@@ -516,10 +505,10 @@ with tabs[5]:
             rec = make_subplots(rows=1, cols=len(logs_used), shared_yaxes=True,
                                 horizontal_spacing=0.02, subplot_titles=logs_used)
             for j, log in enumerate(logs_used, start=1):
-                rec.add_trace(go.Scattergl(x=data[log][m_], y=dep, mode="lines", name="Measured",
+                rec.add_trace(go.Scatter(x=data[log][m_], y=dep, mode="lines", name="Measured",
                                            line=dict(color="#444", width=1), showlegend=j == 1),
                               row=1, col=j)
-                rec.add_trace(go.Scattergl(x=res.modelled[log].to_numpy()[m_], y=dep,
+                rec.add_trace(go.Scatter(x=res.modelled[log].to_numpy()[m_], y=dep,
                                            mode="lines", name="Modelled",
                                            line=dict(color="#c44536", width=1),
                                            showlegend=j == 1), row=1, col=j)
@@ -531,7 +520,7 @@ with tabs[5]:
             rec.update_layout(height=640, plot_bgcolor="white", margin=dict(t=40),
                               legend=dict(orientation="h", y=-0.08))
             c2.plotly_chart(rec, use_container_width=True)
-            mf = go.Figure(go.Scattergl(x=res.misfit[m_], y=dep, mode="lines",
+            mf = go.Figure(go.Scatter(x=res.misfit[m_], y=dep, mode="lines",
                                         line=dict(color="#8a5a9e", width=1)))
             mf.add_vline(x=1, line_dash="dash")
             mf.update_yaxes(autorange="reversed", showticklabels=False)
@@ -570,7 +559,7 @@ with tabs[5]:
             c1.plotly_chart(bar, use_container_width=True)
             sc = go.Figure()
             for comp in chk["true"].columns:
-                sc.add_trace(go.Scattergl(x=chk["true"][comp], y=chk["recovered"][comp],
+                sc.add_trace(go.Scatter(x=chk["true"][comp], y=chk["recovered"][comp],
                                           mode="markers", name=comp, marker=dict(
                                               size=4, color=MM_COLORS.get(comp, "#888"),
                                               line=dict(color="#444", width=0.3))))
@@ -670,10 +659,10 @@ with tabs[6]:
             m_ = zmask
             prof = go.Figure()
             for i, mm in enumerate(perm.MODELS):
-                prof.add_trace(go.Scattergl(x=ks[mm][m_], y=well.depth[m_], mode="lines",
+                prof.add_trace(go.Scatter(x=ks[mm][m_], y=well.depth[m_], mode="lines",
                                             name=perm.LABELS[mm], line=dict(width=1)))
             if calibrate:
-                prof.add_trace(go.Scattergl(x=k_save[m_], y=well.depth[m_], mode="lines",
+                prof.add_trace(go.Scatter(x=k_save[m_], y=well.depth[m_], mode="lines",
                                             name=f"{perm.LABELS[model]} calibrated",
                                             line=dict(width=2, color="black")))
             if core is not None:
@@ -1162,9 +1151,9 @@ with tabs[8]:
                     dz = well.depth[zmask]
                     tr = go.Figure()
                     if sw_name != "(none)":
-                        tr.add_trace(go.Scattergl(x=well[sw_name][zmask], y=dz, mode="lines", name=f"Log {sw_name}",
+                        tr.add_trace(go.Scatter(x=well[sw_name][zmask], y=dz, mode="lines", name=f"Log {sw_name}",
                                                   line=dict(color="#444", width=1)))
-                    tr.add_trace(go.Scattergl(x=sw_mod[zmask], y=dz, mode="lines", name="Saturation-height",
+                    tr.add_trace(go.Scatter(x=sw_mod[zmask], y=dz, mode="lines", name="Saturation-height",
                                               line=dict(color="#c44536", width=1.5)))
                     fin = np.isfinite(tvd_all)
                     if fin.any() and np.nanmin(tvd_all) <= fwl <= np.nanmax(tvd_all):
@@ -1183,7 +1172,7 @@ with tabs[8]:
                     if vcut is not None:
                         show &= np.nan_to_num(well[well.find("vsh")], nan=1.0) < vcut
                     if sw_name != "(none)":
-                        hx.add_trace(go.Scattergl(
+                        hx.add_trace(go.Scatter(
                             x=well[sw_name][show], y=hafwl[show], mode="markers", name="Log Sw",
                             marker=dict(size=4, color=np.log10(np.clip(k_all[show], 1e-3, None)),
                                         colorscale="Viridis", colorbar=dict(title="log k", x=1.02),
@@ -1310,6 +1299,13 @@ with tabs[10]:
         if c2.button("Add TVD curve to well", type="primary"):
             save_curve(well, "TVD", tvd_logged, well.depth_unit, "TVD by minimum curvature",
                        "survey", {"stations": len(srv)})
+
+# ----- the later modules, one file each in app/tabs ---------------------------------
+for tab, render in zip(tabs[11:], (extra.nmr.render, extra.toc.render, extra.motifs.render,
+                                   extra.pressure.render, extra.seismic.render,
+                                   extra.sedarch.render)):
+    with tab:
+        render(well, zmask, top, base, set_well)
 
 # ----- after a save: rerun so every tab and the sidebar show the new curves ---------
 if "_saved" in st.session_state:
