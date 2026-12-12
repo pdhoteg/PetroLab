@@ -50,6 +50,7 @@ class Well:
     header: dict[str, str] = field(default_factory=dict)
     params: dict[str, dict] = field(default_factory=dict)   # per-module settings
     survey: pd.DataFrame | None = None                       # MD, INC, AZI (+ TVD...)
+    core: pd.DataFrame | None = None                         # DEPTH, PHI, K at plug depths
 
     # ----- access ---------------------------------------------------------
     def __getitem__(self, mnemonic: str) -> np.ndarray:

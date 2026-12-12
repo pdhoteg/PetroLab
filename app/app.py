@@ -18,7 +18,10 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "examples"))
 
 from petrolab import Well  # noqa: E402
+from petrolab import core as corelib  # noqa: E402
 from petrolab.modules import archie, pay, porosity, survey, vsh, water  # noqa: E402
+from petrolab.modules import flow_units as fu  # noqa: E402
+from petrolab.modules import permeability as perm  # noqa: E402
 from petrolab.plots import crossplot, log_plot  # noqa: E402
 
 st.set_page_config(page_title="PetroLab", layout="wide")
@@ -26,8 +29,10 @@ st.set_page_config(page_title="PetroLab", layout="wide")
 
 # ----- well state --------------------------------------------------------------
 def load_sample() -> tuple[Well, pd.DataFrame]:
-    from make_synthetic import build
-    return build()
+    from make_synthetic import build, build_core
+    well, srv = build()
+    well.core = build_core()
+    return well, srv
 
 
 def get_well() -> Well | None:
@@ -109,6 +114,17 @@ with st.sidebar:
         st.caption(f"{lo:.1f}–{hi:.1f} {well.depth_unit}, step {well.step:.3f}, "
                    f"{len(well.depth)} samples")
         zone = st.slider("Zone of interest", lo, hi, (lo, hi), key="zone")
+        core_up = st.file_uploader("Core data CSV (depth, porosity, permeability)",
+                                   type=["csv"], key="core_up")
+        if core_up is not None and st.session_state.get("core_name") != core_up.name:
+            try:
+                well.core = corelib.read_core(core_up)
+                st.session_state["core_name"] = core_up.name
+            except ValueError as e:
+                st.error(str(e))
+        if well.core is not None:
+            st.caption(f"Core: {len(well.core)} plugs, "
+                       f"{well.core['DEPTH'].min():.1f}–{well.core['DEPTH'].max():.1f} {well.depth_unit}")
         st.markdown("**Curves**")
         inv = pd.DataFrame([{"Curve": c.mnemonic, "Unit": c.unit, "From": c.source}
                             for c in well.curves.values()])
@@ -127,7 +143,7 @@ top, base = st.session_state.get("zone", (None, None))
 zmask = well.interval(top, base)
 
 tabs = st.tabs(["Logs", "Shale volume", "Density porosity", "Formation water",
-                "Archie Sw", "Pay summary", "Trajectory"])
+                "Archie Sw", "Permeability", "Flow units", "Pay summary", "Trajectory"])
 
 # ----- Logs ----------------------------------------------------------------------
 with tabs[0]:
@@ -378,8 +394,253 @@ with tabs[4]:
                              margin=dict(t=40))
             c2.plotly_chart(hf, use_container_width=True)
 
-# ----- Pay summary -----------------------------------------------------------------
+# ----- Permeability ----------------------------------------------------------------
 with tabs[5]:
+    st.subheader("Permeability from logs")
+    st.caption("Timur, Tixier and Coates from porosity and irreducible water saturation; "
+               "for sandstones. Optionally calibrated to core.")
+    left, right = st.columns([1, 2.4])
+    with left:
+        kphi_name = curve_select(well, "Porosity curve", "phi", "k_phi", prefer="PHID")
+        sw_name = well.find("sw") or ("SW" if "SW" in well else None)
+        swi_options = (["Sw curve", "Buckles number"] if sw_name else ["Buckles number"])
+        swi_src = st.radio("Irreducible water saturation from", swi_options, key="k_swi_src")
+    if kphi_name:
+        kphi = well[kphi_name]
+        with left:
+            if swi_src == "Sw curve":
+                st.caption("Only valid at irreducible saturation: below a contact Sw is not "
+                           "Swi and k comes out far too low. Use the Buckles number there.")
+                sw_curve = st.selectbox("Sw curve", well.candidates("sw"), key="k_sw")
+                swi = perm.swi_from_sw(well[sw_curve])
+                buckles_c = None
+            else:
+                default_c = 0.04
+                if sw_name:
+                    bm = zmask & (well[sw_name] < 0.95)
+                    if "VSH" in well:
+                        bm &= well["VSH"] <= 0.4
+                    est = perm.buckles_number(kphi, well[sw_name], bm)
+                    if np.isfinite(est):
+                        default_c = round(est, 4)
+                buckles_c = st.number_input("Buckles number (φ·Swi)", value=float(default_c),
+                                            min_value=0.005, max_value=0.2, step=0.005,
+                                            format="%.4f", key=f"k_c_{default_c}")
+                swi = perm.swi_from_buckles(kphi, buckles_c)
+            vsh_cut = None
+            if "VSH" in well:
+                vsh_cut = st.slider("Blank k where Vsh >", 0.0, 1.0, 0.5, 0.05, key="k_vcut")
+            phi_cut = st.slider("Blank k where φ <", 0.0, 0.2, 0.03, 0.01, key="k_pcut")
+            model = st.selectbox("Model to save", perm.MODELS, format_func=perm.LABELS.get,
+                                 key="k_model")
+        ks = {m: perm.apply_cutoffs(perm.permeability(kphi, swi, m),
+                                    well["VSH"] if "VSH" in well else None, kphi,
+                                    vsh_cut, phi_cut)
+              for m in perm.MODELS}
+        core = well.core
+        cals = {}
+        if core is not None and len(core):
+            in_log = (core["DEPTH"] >= well.depth.min()) & (core["DEPTH"] <= well.depth.max())
+            cdepth = core["DEPTH"][in_log].to_numpy()
+            ck = core["K"][in_log].to_numpy()
+            with left:
+                calibrate = st.checkbox("Calibrate to core", value=True, key="k_cal")
+                fit_slope = st.checkbox("Fit slope as well as multiplier", value=True,
+                                        key="k_slope", disabled=not calibrate)
+            for m in perm.MODELS:
+                at_core = corelib.at_log_depths(cdepth, well.depth, ks[m], max_gap=2 * well.step)
+                cals[m] = (at_core, perm.calibrate(at_core, ck, fit_slope))
+        else:
+            calibrate = False
+            with left:
+                st.caption("Load core data in the sidebar to calibrate.")
+        k_save = ks[model]
+        if calibrate and model in cals:
+            k_save = np.where(np.isfinite(ks[model]), perm.apply_calibration(ks[model],
+                                                                              cals[model][1]),
+                              np.nan)
+        with left:
+            label = f"Save PERM ({perm.LABELS[model]}{', calibrated' if calibrate else ''})"
+            if st.button(label, type="primary"):
+                p = dict(phi=kphi_name, swi=swi_src, buckles=buckles_c, model=model,
+                         vsh_cut=vsh_cut, phi_cut=phi_cut)
+                if calibrate:
+                    p["calibration"] = {k: v for k, v in cals[model][1].items()}
+                save_curve(well, "PERM", k_save, "md",
+                           f"k {perm.LABELS[model]}{' core-calibrated' if calibrate else ''}",
+                           "permeability", p)
+                well.add_curve("SWI", swi, "v/v", "Irreducible Sw used for k", "permeability")
+        with right:
+            if cals:
+                rows = [{"Model": perm.LABELS[m], "Pairs": c["n"],
+                         "RMS log error, raw": c["rms_before"],
+                         "RMS log error, calibrated": c["rms_after"], "R²": c["r2"],
+                         "Multiplier 10^a": 10 ** c["a"], "Slope b": c["b"]}
+                        for m, (_, c) in cals.items()]
+                st.dataframe(pd.DataFrame(rows).style.format(
+                    {c: "{:.2f}" for c in rows[0] if c not in ("Model", "Pairs")}),
+                    hide_index=True, use_container_width=True)
+            c1, c2 = st.columns([1, 1.2])
+            m_ = zmask
+            prof = go.Figure()
+            for i, mm in enumerate(perm.MODELS):
+                prof.add_trace(go.Scattergl(x=ks[mm][m_], y=well.depth[m_], mode="lines",
+                                            name=perm.LABELS[mm], line=dict(width=1)))
+            if calibrate:
+                prof.add_trace(go.Scattergl(x=k_save[m_], y=well.depth[m_], mode="lines",
+                                            name=f"{perm.LABELS[model]} calibrated",
+                                            line=dict(width=2, color="black")))
+            if core is not None:
+                cm = (core["DEPTH"] >= (top or -np.inf)) & (core["DEPTH"] <= (base or np.inf))
+                prof.add_trace(go.Scatter(x=core["K"][cm], y=core["DEPTH"][cm], mode="markers",
+                                          name="Core", marker=dict(size=5, color="#c44536")))
+            prof.update_xaxes(type="log", range=[-3, 4], title="k (md)")
+            prof.update_yaxes(autorange="reversed", title=f"Depth ({well.depth_unit})")
+            prof.update_layout(height=620, plot_bgcolor="white", margin=dict(t=20),
+                               legend=dict(orientation="h", y=-0.1))
+            c1.plotly_chart(prof, use_container_width=True)
+            if cals:
+                xp = go.Figure()
+                for mm, (at_core, _) in cals.items():
+                    xp.add_trace(go.Scatter(x=at_core, y=ck, mode="markers", name=perm.LABELS[mm],
+                                            marker=dict(size=5)))
+                if calibrate:
+                    at_core, cal = cals[model]
+                    xs = np.logspace(-3, 5, 20)
+                    xp.add_trace(go.Scatter(x=xs, y=perm.apply_calibration(xs, cal), mode="lines",
+                                            name="Calibration", line=dict(color="black")))
+                xp.add_trace(go.Scatter(x=[1e-3, 1e5], y=[1e-3, 1e5], mode="lines", name="1:1",
+                                        line=dict(dash="dash", color="#888")))
+                xp.update_xaxes(type="log", title="Log k (md)", range=[-3, 4.5])
+                xp.update_yaxes(type="log", title="Core k (md)", range=[-3, 4.5])
+                xp.update_layout(height=320, plot_bgcolor="white", margin=dict(t=30),
+                                 title="Core against log k")
+                c2.plotly_chart(xp, use_container_width=True)
+            if sw_name:
+                bk = crossplot(kphi[m_], well[sw_name][m_],
+                               color=well["VSH"][m_] if "VSH" in well else None,
+                               xlabel=f"{kphi_name} (v/v)", ylabel=f"{sw_name} (v/v)",
+                               color_label="VSH", height=300)
+                ph = np.linspace(0.03, 0.4, 60)
+                for c in (0.02, 0.04, 0.06, 0.08) + ((buckles_c,) if buckles_c else ()):
+                    bk.add_trace(go.Scatter(x=ph, y=np.clip(c / ph, 0, 1), mode="lines",
+                                            line=dict(dash="dot", width=1,
+                                                      color="black" if c == buckles_c else "#888"),
+                                            name=f"BVW {c:.3f}", showlegend=False))
+                bk.update_layout(title="Buckles plot (lines of constant φ·Sw)",
+                                 xaxis_range=[0, 0.4], yaxis_range=[0, 1.05], margin=dict(t=30))
+                c2.plotly_chart(bk, use_container_width=True)
+
+# ----- Flow units ------------------------------------------------------------------
+with tabs[6]:
+    st.subheader("Flow units and rock types")
+    sources = []
+    if well.core is not None and len(well.core):
+        sources.append("Core plugs")
+    if "PERM" in well:
+        sources.append("Log curves")
+    if not sources:
+        st.info("Load core data in the sidebar, or save a PERM curve in the Permeability tab.")
+    else:
+        left, right = st.columns([1, 2.6])
+        with left:
+            src = st.radio("Data", sources, key="fu_src")
+            if src == "Core plugs":
+                c = well.core
+                cm = (c["DEPTH"] >= (top or -np.inf)) & (c["DEPTH"] <= (base or np.inf))
+                d, k_, p_ = (c[col][cm].to_numpy(float) for col in ("DEPTH", "K", "PHI"))
+            else:
+                fphi = curve_select(well, "Porosity curve", "phi", "fu_phi", prefer="PHID")
+                ok = zmask & np.isfinite(well["PERM"]) & np.isfinite(well[fphi]) & (well[fphi] > 0)
+                d, k_, p_ = well.depth[ok], well["PERM"][ok], well[fphi][ok]
+            min_n = st.slider("Smallest unit (samples)", 1, 20, 4, key="fu_min")
+        if d.size < 2:
+            right.info("Not enough samples in the zone.")
+        else:
+            r35 = fu.winland_r35(k_, p_)
+            cls = fu.pore_class(r35)
+            labels = fu.units_from_classes(d, cls, min_n)
+            table = fu.unit_table(d, k_, p_, labels)
+            lor = fu.lorenz(k_, p_, fu.thickness(d))
+            smlp = fu.stratigraphic_profile(d, k_, p_)
+            with left:
+                st.metric("Lorenz coefficient", f"{lor['lc']:.2f}",
+                          "0 = uniform, 1 = all flow in one bed", delta_color="off")
+                st.metric("Flow units", f"{len(table)}")
+                if src == "Log curves" and st.button("Save R35, FZI, FLOW_UNIT to well",
+                                                     type="primary"):
+                    r35_full = np.full_like(well.depth, np.nan)
+                    fzi_full = np.full_like(well.depth, np.nan)
+                    fu_full = np.full_like(well.depth, np.nan)
+                    r35_full[ok] = r35
+                    fzi_full[ok] = fu.fzi(k_, p_)
+                    fu_full[ok] = labels
+                    save_curve(well, "R35", r35_full, "um", "Winland R35", "flow_units",
+                               dict(source=src, min_samples=min_n))
+                    well.add_curve("FZI", fzi_full, "um", "Flow zone indicator", "flow_units")
+                    well.add_curve("FLOW_UNIT", fu_full, "", "Flow unit number", "flow_units")
+            with right:
+                c1, c2, c3 = st.columns(3)
+                kp = go.Figure()
+                for name in fu.CLASS_NAMES:
+                    sel = cls == name
+                    if sel.any():
+                        kp.add_trace(go.Scatter(x=p_[sel], y=k_[sel], mode="markers", name=name,
+                                                marker=dict(size=5, color=fu.CLASS_COLORS[name])))
+                ph = np.linspace(0.02, 0.4, 50)
+                for r in (0.1, 0.5, 2, 10):
+                    kp.add_trace(go.Scatter(x=ph, y=fu.winland_k(r, ph), mode="lines",
+                                            line=dict(dash="dot", color="#666", width=1),
+                                            name=f"R35 {r} µm", showlegend=False))
+                    kp.add_annotation(x=0.4, y=np.log10(fu.winland_k(r, 0.4)), text=f"{r} µm",
+                                      showarrow=False, xanchor="left", font_size=10)
+                kp.update_xaxes(range=[0, 0.42], title="Porosity (v/v)")
+                kp.update_yaxes(type="log", range=[-3, 4], title="k (md)")
+                kp.update_layout(height=380, plot_bgcolor="white", margin=dict(t=30, r=40),
+                                 title="Winland k–φ", legend=dict(orientation="h", y=-0.25))
+                c1.plotly_chart(kp, use_container_width=True)
+                lp = go.Figure([go.Scatter(x=lor["storage"], y=lor["flow"], mode="lines",
+                                           name="Lorenz", line=dict(color="#2a6f97")),
+                                go.Scatter(x=[0, 1], y=[0, 1], mode="lines", name="Uniform",
+                                           line=dict(dash="dash", color="#888"))])
+                lp.update_layout(height=380, plot_bgcolor="white", margin=dict(t=30),
+                                 title=f"Lorenz plot (Lc = {lor['lc']:.2f})",
+                                 xaxis_title="Cumulative storage φh", showlegend=False,
+                                 yaxis_title="Cumulative flow capacity kh")
+                c2.plotly_chart(lp, use_container_width=True)
+                sp = go.Figure(go.Scatter(x=smlp["storage"], y=smlp["flow"], mode="lines+markers",
+                                          marker=dict(size=3), line=dict(color="#3a7d44")))
+                sp.add_trace(go.Scatter(x=[0, 1], y=[0, 1], mode="lines",
+                                        line=dict(dash="dash", color="#888")))
+                sp.update_layout(height=380, plot_bgcolor="white", margin=dict(t=30),
+                                 title="Stratigraphic flow profile", showlegend=False,
+                                 xaxis_title="Cumulative storage (depth order)",
+                                 yaxis_title="Cumulative flow capacity")
+                c3.plotly_chart(sp, use_container_width=True)
+                c1, c2 = st.columns([1, 2.2])
+                tr = go.Figure()
+                for name in fu.CLASS_NAMES:
+                    sel = cls == name
+                    if sel.any():
+                        tr.add_trace(go.Bar(x=r35[sel], y=d[sel], orientation="h", name=name,
+                                            marker_color=fu.CLASS_COLORS[name],
+                                            width=max(np.median(np.diff(d)), 0.1),
+                                            showlegend=False))
+                for _, row in table.iterrows():
+                    tr.add_hline(y=row["Top"], line=dict(color="#333", width=1, dash="dot"))
+                tr.update_xaxes(type="log", title="R35 (µm)")
+                tr.update_yaxes(autorange="reversed", title=f"Depth ({well.depth_unit})")
+                tr.update_layout(height=460, plot_bgcolor="white", margin=dict(t=20),
+                                 barmode="overlay")
+                c1.plotly_chart(tr, use_container_width=True)
+                c2.dataframe(table.style.format({
+                    "Top": "{:.2f}", "Base": "{:.2f}", "Mean φ": "{:.3f}",
+                    "Geo-mean k (md)": "{:.2f}", "Median R35 (µm)": "{:.2f}",
+                    "Storage %": "{:.1f}", "Flow capacity %": "{:.1f}", "Speed": "{:.2f}"}),
+                    hide_index=True, use_container_width=True, height=460)
+
+# ----- Pay summary -----------------------------------------------------------------
+with tabs[7]:
     st.subheader("Net reservoir and net pay")
     needed = {"VSH": "Shale volume", "SW": "Archie Sw"}
     missing = [f"{k} ({v} tab)" for k, v in needed.items() if k not in well]
@@ -415,7 +676,7 @@ with tabs[5]:
         right.plotly_chart(log_plot(well, top=top, base=base, height=650), use_container_width=True)
 
 # ----- Trajectory -------------------------------------------------------------------
-with tabs[6]:
+with tabs[8]:
     st.subheader("Well trajectory (minimum curvature)")
     up = st.file_uploader("Survey CSV with MD, INC, AZI columns", type=["csv"], key="srv_up")
     if up is not None:

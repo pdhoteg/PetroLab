@@ -8,7 +8,7 @@ three feed the pay summary without re-entering anything.
 All equations are standard published methods, implemented from scratch and
 covered by tests.
 
-## Modules (phase 1)
+## Modules
 
 | Tab | Method | Writes to the well |
 |---|---|---|
@@ -17,12 +17,19 @@ covered by tests.
 | Density porosity | φD = (ρma − ρb)/(ρma − ρfl); first-order error budget | `PHID`, `PHID_SD` |
 | Formation water | Rw ↔ NaCl salinity ↔ temperature (Bateman & Konen fit, Arps correction) | Rw (well parameter) |
 | Archie Sw | Sw, Pickett plot, tornado and Monte Carlo sensitivity | `SW`, `BVW` |
+| Permeability | Timur, Tixier, Coates; Swi from the Sw curve or a Buckles number; core calibration (multiplier or power law) | `PERM`, `SWI` |
+| Flow units | Winland R35 and pore-throat classes, RQI/FZI, Lorenz plot and coefficient, stratigraphic flow profile, flow units with storage and flow capacity | `R35`, `FZI`, `FLOW_UNIT` |
 | Pay summary | Vsh, φ and Sw cutoffs; net reservoir, net pay, HC pore thickness | `RES_FLAG`, `PAY_FLAG` |
 | Trajectory | Minimum-curvature survey; 3D path; TVD at log depths | `TVD` |
 
 The settings each module used are stored on the well (`well.params`) and the
 curve inventory shows which module made each curve. Export the whole well as
 LAS or CSV from the sidebar.
+
+Core data (a CSV with depth, porosity and permeability columns; porosity in
+percent is converted) is loaded in the sidebar and kept on the well as
+`well.core`. The Permeability tab calibrates to it, and the Flow units tab
+can work on core plugs or on the log curves.
 
 ## Install and run
 
@@ -33,6 +40,8 @@ streamlit run app/app.py
 
 The app opens with a synthetic sand–shale well (`examples/make_synthetic.py`)
 whose answer is known: Rw = 0.05 ohm.m, a = 1, m = n = 2, oil above 1745 m.
+It comes with 274 core plugs over two cored intervals, whose permeability
+follows a Winland R35 that falls as the rock gets shalier.
 
 ## Use from Python
 
@@ -55,12 +64,11 @@ pytest
 
 ## Roadmap
 
-1. Permeability (Timur, Tixier, Coates) and flow units (Winland R35, Lorenz)
-2. Multimineral least-squares solver
-3. MICP: Thomeer/GEV fitting, saturation–height, Purcell/Burdine kr
-4. TOC (Passey ΔlogR) and brittleness
-5. GR motifs and depositional environment
-6. Synthetic seismogram and AVO (Zoeppritz, Aki–Richards, Shuey)
-7. Pore pressure and fracture gradient (Eaton, Bowers)
-8. NMR T2 simulation
-9. Synthetic wells from SedArch3D volumes
+1. Multimineral least-squares solver
+2. MICP: Thomeer/GEV fitting, saturation–height, Purcell/Burdine kr
+3. TOC (Passey ΔlogR) and brittleness
+4. GR motifs and depositional environment
+5. Synthetic seismogram and AVO (Zoeppritz, Aki–Richards, Shuey)
+6. Pore pressure and fracture gradient (Eaton, Bowers)
+7. NMR T2 simulation
+8. Synthetic wells from SedArch3D volumes
