@@ -1,0 +1,459 @@
+"""PetroLab app: one shared well, many petrophysics modules.
+
+Run with:  streamlit run app/app.py
+"""
+from __future__ import annotations
+
+import sys
+import tempfile
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import plotly.graph_objects as go
+import streamlit as st
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "examples"))
+
+from petrolab import Well  # noqa: E402
+from petrolab.modules import archie, pay, porosity, survey, vsh, water  # noqa: E402
+from petrolab.plots import crossplot, log_plot  # noqa: E402
+
+st.set_page_config(page_title="PetroLab", layout="wide")
+
+
+# ----- well state --------------------------------------------------------------
+def load_sample() -> tuple[Well, pd.DataFrame]:
+    from make_synthetic import build
+    return build()
+
+
+def get_well() -> Well | None:
+    return st.session_state.get("well")
+
+
+def set_well(well: Well, srv: pd.DataFrame | None = None) -> None:
+    st.session_state["well"] = well
+    st.session_state["survey_raw"] = srv
+    st.session_state.pop("zone", None)
+
+
+def save_curve(well: Well, mnemonic: str, values, unit: str, descr: str, module: str,
+               params: dict) -> None:
+    well.add_curve(mnemonic, values, unit, descr, module)
+    well.params[module] = params
+    st.toast(f"Saved {mnemonic} to the well")
+
+
+def curve_select(well: Well, label: str, kind: str, key: str, prefer: str | None = None):
+    options = well.candidates(kind)
+    if prefer and prefer in options:
+        options.remove(prefer)
+        options.insert(0, prefer)
+    if not options:
+        st.warning(f"No curves in the well for {label}.")
+        return None
+    return st.selectbox(label, options, key=key)
+
+
+def well_bytes(well: Well, suffix: str) -> bytes:
+    with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as f:
+        path = Path(f.name)
+    well.save(path)
+    data = path.read_bytes()
+    path.unlink(missing_ok=True)
+    return data
+
+
+def zmean(x, mask):
+    x = np.asarray(x, float)[mask]
+    return float(np.nanmean(x)) if np.isfinite(x).any() else float("nan")
+
+
+# ----- sidebar: load, zone, inventory, export -------------------------------------
+with st.sidebar:
+    st.title("PetroLab")
+    st.caption("One well, shared by every module.")
+    source = st.radio("Load a well", ["Sample well", "LAS file", "CSV file"], horizontal=True)
+    if source == "Sample well":
+        if st.button("Load sample well", use_container_width=True):
+            set_well(*load_sample())
+    elif source == "LAS file":
+        up = st.file_uploader("LAS 2.0 file", type=["las", "LAS"])
+        if up is not None and st.button("Load LAS", use_container_width=True):
+            try:
+                set_well(Well.from_las(up, name=None))
+            except Exception as e:      # show parse problems to the user
+                st.error(f"Could not read LAS: {e}")
+    else:
+        up = st.file_uploader("CSV with a depth column", type=["csv"])
+        unit = st.selectbox("Depth unit", ["m", "ft"])
+        if up is not None and st.button("Load CSV", use_container_width=True):
+            try:
+                set_well(Well.from_csv(up, name=Path(up.name).stem, depth_unit=unit))
+            except Exception as e:
+                st.error(f"Could not read CSV: {e}")
+
+    well = get_well()
+    if well is None and "auto_loaded" not in st.session_state:
+        st.session_state["auto_loaded"] = True
+        set_well(*load_sample())
+        well = get_well()
+
+    if well is not None:
+        st.divider()
+        st.subheader(well.name)
+        lo, hi = float(np.nanmin(well.depth)), float(np.nanmax(well.depth))
+        st.caption(f"{lo:.1f}–{hi:.1f} {well.depth_unit}, step {well.step:.3f}, "
+                   f"{len(well.depth)} samples")
+        zone = st.slider("Zone of interest", lo, hi, (lo, hi), key="zone")
+        st.markdown("**Curves**")
+        inv = pd.DataFrame([{"Curve": c.mnemonic, "Unit": c.unit, "From": c.source}
+                            for c in well.curves.values()])
+        st.dataframe(inv, hide_index=True, use_container_width=True, height=260)
+        c1, c2 = st.columns(2)
+        c1.download_button("LAS", well_bytes(well, ".las"), f"{well.name}.las",
+                           use_container_width=True)
+        c2.download_button("CSV", well_bytes(well, ".csv"), f"{well.name}.csv",
+                           use_container_width=True)
+
+if well is None:
+    st.info("Load a well from the sidebar to begin.")
+    st.stop()
+
+top, base = st.session_state.get("zone", (None, None))
+zmask = well.interval(top, base)
+
+tabs = st.tabs(["Logs", "Shale volume", "Density porosity", "Formation water",
+                "Archie Sw", "Pay summary", "Trajectory"])
+
+# ----- Logs ----------------------------------------------------------------------
+with tabs[0]:
+    st.plotly_chart(log_plot(well, top=top, base=base, height=850), use_container_width=True)
+
+# ----- Vsh -----------------------------------------------------------------------
+with tabs[1]:
+    st.subheader("Shale volume from gamma ray")
+    left, right = st.columns([1, 2.4])
+    with left:
+        gr_name = curve_select(well, "Gamma ray curve", "gr", "vsh_gr")
+        if gr_name:
+            gr = well[gr_name]
+            p_lo, p_hi = vsh.pick_endpoints(gr[zmask])
+            gr_clean = st.number_input("GR clean (sand line)", value=round(p_lo, 1), key="vsh_clean")
+            gr_shale = st.number_input("GR shale (shale line)", value=round(p_hi, 1), key="vsh_shale")
+            model = st.selectbox("Model to save", vsh.MODELS, format_func=vsh.LABELS.get,
+                                 key="vsh_model")
+            cutoff = st.slider("Vsh cutoff for net-to-gross", 0.0, 1.0, 0.4, 0.05, key="vsh_cut")
+    if gr_name and gr_shale > gr_clean:
+        results = vsh.compare_models(gr, gr_clean, gr_shale, cutoff)
+        ntg = {vsh.LABELS[m]: vsh.net_to_gross(r["vsh"][zmask], cutoff) for m, r in results.items()}
+        with left:
+            st.dataframe(pd.DataFrame({"Model": ntg.keys(), "Net-to-gross": ntg.values()})
+                         .style.format({"Net-to-gross": "{:.2f}"}), hide_index=True,
+                         use_container_width=True)
+            if st.button(f"Save VSH ({vsh.LABELS[model]}) to well", type="primary"):
+                save_curve(well, "VSH", results[model]["vsh"], "v/v",
+                           f"Vsh {vsh.LABELS[model]}", "vsh",
+                           dict(gr=gr_name, gr_clean=gr_clean, gr_shale=gr_shale, model=model))
+        with right:
+            igr = np.linspace(0, 1, 101)
+            fig = go.Figure([go.Scatter(x=igr, y=vsh.vsh_from_igr(igr, m), name=vsh.LABELS[m])
+                             for m in vsh.MODELS])
+            fig.update_layout(height=300, xaxis_title="Gamma-ray index", yaxis_title="Vsh",
+                              margin=dict(t=20, b=40), plot_bgcolor="white")
+            c1, c2 = st.columns(2)
+            c1.plotly_chart(fig, use_container_width=True)
+            hist = go.Figure(go.Histogram(x=gr[zmask], nbinsx=60, marker_color="#3a7d44"))
+            for v, label in ((gr_clean, "clean"), (gr_shale, "shale")):
+                hist.add_vline(x=v, line_dash="dash", annotation_text=label)
+            hist.update_layout(height=300, xaxis_title=gr_name, margin=dict(t=20, b=40),
+                               plot_bgcolor="white")
+            c2.plotly_chart(hist, use_container_width=True)
+            m = zmask
+            prof = go.Figure([go.Scattergl(x=results[k]["vsh"][m], y=well.depth[m], name=vsh.LABELS[k],
+                                           mode="lines", line=dict(width=1)) for k in vsh.MODELS])
+            prof.add_vline(x=cutoff, line_dash="dot")
+            prof.update_yaxes(autorange="reversed", title=f"Depth ({well.depth_unit})")
+            prof.update_layout(height=520, xaxis_title="Vsh", xaxis_range=[0, 1],
+                               margin=dict(t=20), plot_bgcolor="white")
+            st.plotly_chart(prof, use_container_width=True)
+    elif gr_name:
+        left.error("GR shale must be greater than GR clean.")
+
+# ----- Density porosity ----------------------------------------------------------
+with tabs[2]:
+    st.subheader("Density porosity with error budget")
+    left, right = st.columns([1, 2.4])
+    with left:
+        rhob_name = curve_select(well, "Bulk density curve", "rhob", "phi_rhob")
+        lith = st.selectbox("Matrix", list(porosity.MATRIX) + ["custom"], key="phi_lith")
+        rho_ma = st.number_input("Matrix density (g/cc)",
+                                 value=porosity.MATRIX.get(lith, 2.65), step=0.01,
+                                 disabled=lith != "custom", key=f"phi_rma_{lith}")
+        fl = st.selectbox("Fluid", list(porosity.FLUID) + ["custom"], key="phi_fl")
+        rho_fl = st.number_input("Fluid density (g/cc)", value=porosity.FLUID.get(fl, 1.0),
+                                 step=0.01, disabled=fl != "custom", key=f"phi_rfl_{fl}")
+        st.markdown("**Uncertainty (1 standard deviation)**")
+        sd_b = st.number_input("Bulk density (g/cc)", value=0.015, step=0.005, format="%.3f")
+        sd_ma = st.number_input("Matrix density (g/cc)", value=0.010, step=0.005, format="%.3f")
+        sd_fl = st.number_input("Fluid density (g/cc)", value=0.050, step=0.01, format="%.3f")
+    if rhob_name and rho_ma > rho_fl:
+        rhob = well[rhob_name]
+        phid = porosity.density_porosity(rhob, rho_ma, rho_fl)
+        phid = np.where(np.isfinite(rhob), phid, np.nan)
+        eb = porosity.error_budget(rhob, rho_ma, rho_fl, sd_b, sd_ma, sd_fl)
+        with left:
+            st.metric("Mean φD in zone", f"{zmean(phid, zmask):.3f}",
+                      f"± {zmean(eb['sd_phi'], zmask):.3f} (1σ)", delta_color="off")
+            if st.button("Save PHID and PHID_SD to well", type="primary"):
+                save_curve(well, "PHID", phid, "v/v", "Density porosity", "porosity",
+                           dict(rhob=rhob_name, rho_ma=rho_ma, rho_fl=rho_fl))
+                well.add_curve("PHID_SD", eb["sd_phi"], "v/v", "1σ of PHID", "porosity")
+        with right:
+            m = zmask
+            d = well.depth[m]
+            fig = go.Figure([
+                go.Scatter(x=(phid - eb["sd_phi"])[m], y=d, line=dict(width=0), showlegend=False),
+                go.Scatter(x=(phid + eb["sd_phi"])[m], y=d, fill="tonextx", line=dict(width=0),
+                           fillcolor="rgba(42,111,151,0.25)", name="±1σ"),
+                go.Scatter(x=phid[m], y=d, line=dict(color="#2a6f97", width=1), name="φD")])
+            fig.update_yaxes(autorange="reversed", title=f"Depth ({well.depth_unit})")
+            fig.update_layout(height=600, xaxis_title="Porosity (v/v)", plot_bgcolor="white",
+                              margin=dict(t=20))
+            c1, c2 = st.columns([2, 1])
+            c1.plotly_chart(fig, use_container_width=True)
+            share = {k: zmean(v, m) for k, v in eb["share"].items()}
+            bar = go.Figure(go.Bar(x=["Bulk density", "Matrix density", "Fluid density"],
+                                   y=list(share.values()), marker_color="#c44536"))
+            bar.update_layout(height=300, yaxis_title="Share of variance", yaxis_tickformat=".0%",
+                              margin=dict(t=30), title="Where the uncertainty comes from",
+                              plot_bgcolor="white")
+            c2.plotly_chart(bar, use_container_width=True)
+            nphi_name = well.find("nphi")
+            if nphi_name:
+                c2.plotly_chart(crossplot(well[nphi_name][m], rhob[m], color=well.depth[m],
+                                          xlabel=nphi_name, ylabel=rhob_name,
+                                          color_label="Depth", height=300)
+                                .update_yaxes(autorange="reversed"),
+                                use_container_width=True)
+
+# ----- Formation water -----------------------------------------------------------
+with tabs[3]:
+    st.subheader("Rw · salinity · temperature")
+    st.caption("Give any two; the third is computed (Arps temperature correction, "
+               "Bateman & Konen fit for NaCl).")
+    left, right = st.columns([1, 2])
+    with left:
+        unknown = st.radio("Solve for", ["Rw", "Salinity", "Temperature"], horizontal=True)
+        t_unit = st.radio("Temperature unit", ["°C", "°F"], horizontal=True)
+        rw_in = st.number_input("Rw (ohm.m)", value=0.05, min_value=0.005, step=0.005,
+                                format="%.4f", disabled=unknown == "Rw")
+        ppm_in = st.number_input("NaCl salinity (ppm)", value=50000.0, min_value=100.0,
+                                 step=1000.0, disabled=unknown == "Salinity")
+        t_in = st.number_input(f"Temperature ({t_unit})", value=80.0 if t_unit == "°C" else 176.0,
+                               disabled=unknown == "Temperature")
+        t_f = float(water.c_to_f(t_in)) if t_unit == "°C" else t_in
+        try:
+            res = water.solve(rw=None if unknown == "Rw" else rw_in,
+                              ppm=None if unknown == "Salinity" else ppm_in,
+                              t_f=None if unknown == "Temperature" else t_f)
+            st.metric("Rw", f"{res['rw']:.4f} ohm.m")
+            st.metric("Salinity", f"{res['ppm']:,.0f} ppm NaCl")
+            st.metric("Temperature", f"{res['t_c']:.1f} °C  /  {res['t_f']:.1f} °F")
+            if st.button("Use this Rw for the well", type="primary"):
+                well.params["water"] = res
+                st.toast(f"Rw = {res['rw']:.4f} ohm.m stored on the well")
+        except ValueError as e:
+            st.error(str(e))
+            res = None
+    with right:
+        ppm = np.logspace(3, 5.5, 80)
+        fig = go.Figure()
+        for tc in (25, 50, 75, 100, 150):
+            fig.add_trace(go.Scatter(x=ppm, y=water.rw_from_salinity(ppm, water.c_to_f(tc)),
+                                     name=f"{tc} °C", mode="lines"))
+        if res:
+            fig.add_trace(go.Scatter(x=[res["ppm"]], y=[res["rw"]], mode="markers",
+                                     marker=dict(size=12, color="black", symbol="x"),
+                                     name="Answer"))
+        fig.update_layout(height=520, xaxis_type="log", yaxis_type="log",
+                          xaxis_title="NaCl salinity (ppm)", yaxis_title="Rw (ohm.m)",
+                          plot_bgcolor="white", margin=dict(t=20))
+        st.plotly_chart(fig, use_container_width=True)
+
+# ----- Archie ----------------------------------------------------------------------
+with tabs[4]:
+    st.subheader("Archie water saturation")
+    left, right = st.columns([1, 2.4])
+    with left:
+        phi_name = curve_select(well, "Porosity curve", "phi", "ar_phi", prefer="PHID")
+        rt_name = curve_select(well, "Deep resistivity curve", "rt", "ar_rt")
+        rw_default = well.params.get("water", {}).get("rw", 0.05)
+        rw_a = st.number_input("Rw (ohm.m)", value=float(round(rw_default, 4)), step=0.005,
+                               format="%.4f", key=f"ar_rw_{rw_default:.5f}")
+        c1, c2, c3 = st.columns(3)
+        a = c1.number_input("a", value=1.0, step=0.05)
+        m_exp = c2.number_input("m", value=2.0, step=0.05)
+        n_exp = c3.number_input("n", value=2.0, step=0.05)
+    if phi_name and rt_name:
+        phi_c, rt_c = well[phi_name], well[rt_name]
+        sw = archie.sw_archie(rt_c, phi_c, rw_a, a, m_exp, n_exp)
+        sw = np.where(np.isfinite(phi_c) & np.isfinite(rt_c) & (phi_c > 0), sw, np.nan)
+        with left:
+            if st.button("Save SW and BVW to well", type="primary"):
+                save_curve(well, "SW", sw, "v/v", "Archie Sw", "archie",
+                           dict(phi=phi_name, rt=rt_name, rw=rw_a, a=a, m=m_exp, n=n_exp))
+                well.add_curve("BVW", phi_c * sw, "v/v", "Bulk volume water", "archie")
+        with right:
+            mz = zmask & np.isfinite(sw)
+            c1, c2 = st.columns(2)
+            vsh_col = well["VSH"][mz] if "VSH" in well else None
+            pk = crossplot(phi_c[mz], rt_c[mz], color=vsh_col, xlabel=f"{phi_name} (v/v)",
+                           ylabel=f"{rt_name} (ohm.m)", log_x=True, log_y=True,
+                           color_label="VSH", height=460)
+            for s, (pp, rr) in archie.pickett_lines(rw_a, a, m_exp, n_exp).items():
+                pk.add_trace(go.Scatter(x=pp, y=rr, mode="lines", name=f"Sw {s:.0%}",
+                                        line=dict(dash="dash" if s < 1 else "solid", width=1)))
+            pk.update_layout(title="Pickett plot", showlegend=True,
+                             legend=dict(orientation="h", y=-0.2),
+                             xaxis_range=[np.log10(0.01), np.log10(0.5)],
+                             yaxis_range=[np.log10(0.1), np.log10(1000)])
+            c1.plotly_chart(pk, use_container_width=True)
+            prof = go.Figure([go.Scattergl(x=sw[zmask], y=well.depth[zmask], name="Sw",
+                                           line=dict(color="#2a6f97", width=1))])
+            prof.update_yaxes(autorange="reversed", title=f"Depth ({well.depth_unit})")
+            prof.update_layout(height=460, xaxis_title="Sw (v/v)", xaxis_range=[0, 1],
+                               plot_bgcolor="white", margin=dict(t=30), title="Sw profile")
+            c2.plotly_chart(prof, use_container_width=True)
+
+        st.markdown("#### Sensitivity in the zone")
+        res_mask = zmask & np.isfinite(sw) & (sw < 0.99)
+        if "VSH" in well:
+            res_mask &= well["VSH"] <= 0.4
+        if not res_mask.any():
+            st.info("No reservoir samples in the zone to analyse.")
+        else:
+            base_p = {"a": a, "m": m_exp, "n": n_exp, "rw": rw_a,
+                      "rt": float(np.nanmedian(rt_c[res_mask])),
+                      "phi": float(np.nanmedian(phi_c[res_mask]))}
+            st.caption(f"Base case uses the zone medians of reservoir samples "
+                       f"(Vsh ≤ 0.4 where VSH exists): φ = {base_p['phi']:.3f}, "
+                       f"Rt = {base_p['rt']:.2f} ohm.m.")
+            spread = st.slider("Range around base (±%)", 1, 50, 10)
+            rows = []
+            for k, v in base_p.items():
+                rows.append({"Parameter": k, "Low": v * (1 - spread / 100), "Base": v,
+                             "High": v * (1 + spread / 100)})
+            table = st.data_editor(pd.DataFrame(rows), hide_index=True, disabled=["Parameter", "Base"],
+                                   key=f"ar_table_{spread}_{rw_a}_{a}_{m_exp}_{n_exp}")
+            low = dict(zip(table["Parameter"], table["Low"]))
+            high = dict(zip(table["Parameter"], table["High"]))
+            mode = dict(zip(table["Parameter"], table["Base"]))
+            c1, c2 = st.columns(2)
+            torn = archie.tornado(base_p, low, high)
+            base_sw = torn[0]["base"]
+            tf = go.Figure()
+            labels = [r["param"] for r in torn][::-1]
+            tf.add_trace(go.Bar(y=labels, x=[r["sw_low"] - base_sw for r in torn][::-1],
+                                base=base_sw, orientation="h", name="Low value",
+                                marker_color="#2a6f97"))
+            tf.add_trace(go.Bar(y=labels, x=[r["sw_high"] - base_sw for r in torn][::-1],
+                                base=base_sw, orientation="h", name="High value",
+                                marker_color="#c44536"))
+            tf.add_vline(x=base_sw, line_color="black")
+            tf.update_layout(barmode="overlay", height=360, xaxis_title="Sw",
+                             title=f"Tornado (base Sw = {base_sw:.3f})", plot_bgcolor="white",
+                             margin=dict(t=40))
+            c1.plotly_chart(tf, use_container_width=True)
+            mc = archie.monte_carlo(low, mode, high, 20000, seed=0)
+            p = mc["sw_pct"]
+            hf = go.Figure(go.Histogram(x=mc["sw"], nbinsx=60, marker_color="#3a7d44"))
+            for name, val in p.items():
+                hf.add_vline(x=val, line_dash="dash", annotation_text=f"{name} {val:.3f}")
+            hf.update_layout(height=360, xaxis_title="Sw", plot_bgcolor="white",
+                             title="Monte Carlo, triangular inputs (20 000 draws)",
+                             margin=dict(t=40))
+            c2.plotly_chart(hf, use_container_width=True)
+
+# ----- Pay summary -----------------------------------------------------------------
+with tabs[5]:
+    st.subheader("Net reservoir and net pay")
+    needed = {"VSH": "Shale volume", "SW": "Archie Sw"}
+    missing = [f"{k} ({v} tab)" for k, v in needed.items() if k not in well]
+    left, right = st.columns([1, 2.4])
+    with left:
+        v_name = curve_select(well, "Vsh curve", "vsh", "pay_v", prefer="VSH")
+        p_name = curve_select(well, "Porosity curve", "phi", "pay_p", prefer="PHID")
+        s_name = curve_select(well, "Sw curve", "sw", "pay_s", prefer="SW")
+        vc = st.slider("Vsh ≤", 0.0, 1.0, 0.4, 0.05)
+        pc = st.slider("φ ≥", 0.0, 0.4, 0.08, 0.01)
+        sc = st.slider("Sw ≤", 0.0, 1.0, 0.6, 0.05)
+    if missing:
+        right.info("Save these first for a full chain: " + ", ".join(missing))
+    if v_name and p_name and s_name:
+        s = pay.summary(well.depth, well[v_name], well[p_name], well[s_name], vc, pc, sc, top, base)
+        u = well.depth_unit
+        with right:
+            c = st.columns(4)
+            c[0].metric("Gross", f"{s['gross']:.1f} {u}")
+            c[1].metric("Net reservoir", f"{s['net_reservoir']:.1f} {u}", f"N/G {s['ntg']:.2f}",
+                        delta_color="off")
+            c[2].metric("Net pay", f"{s['net_pay']:.1f} {u}")
+            c[3].metric("HC pore thickness", f"{s['hcpt']:.2f} {u}")
+            c = st.columns(3)
+            c[0].metric("Mean φ in pay", f"{s['phi_avg_pay']:.3f}")
+            c[1].metric("φ-weighted Sw in pay", f"{s['sw_avg_pay']:.3f}")
+            c[2].metric("Mean Vsh in pay", f"{s['vsh_avg_pay']:.3f}")
+        with left:
+            if st.button("Save RES_FLAG and PAY_FLAG to well", type="primary"):
+                save_curve(well, "RES_FLAG", s["reservoir_flag"], "", "Net reservoir flag", "pay",
+                           dict(vsh=v_name, phi=p_name, sw=s_name, vsh_cut=vc, phi_cut=pc, sw_cut=sc))
+                well.add_curve("PAY_FLAG", s["pay_flag"], "", "Net pay flag", "pay")
+        right.plotly_chart(log_plot(well, top=top, base=base, height=650), use_container_width=True)
+
+# ----- Trajectory -------------------------------------------------------------------
+with tabs[6]:
+    st.subheader("Well trajectory (minimum curvature)")
+    up = st.file_uploader("Survey CSV with MD, INC, AZI columns", type=["csv"], key="srv_up")
+    if up is not None:
+        st.session_state["survey_raw"] = pd.read_csv(up)
+    raw = st.session_state.get("survey_raw")
+    if raw is None:
+        st.info("Upload a survey to compute TVD. The sample well comes with one.")
+    else:
+        cols = {c.upper().strip(): c for c in raw.columns}
+        try:
+            srv = survey.minimum_curvature(raw[cols["MD"]], raw[cols["INC"]], raw[cols["AZI"]])
+        except KeyError:
+            st.error("Survey needs MD, INC and AZI columns.")
+            st.stop()
+        well.survey = srv
+        c1, c2 = st.columns([1.4, 1])
+        az = np.arctan2(srv["EAST"].iloc[-1], srv["NORTH"].iloc[-1])   # overall azimuth
+        f3 = go.Figure(go.Scatter3d(x=srv["EAST"], y=srv["NORTH"], z=srv["TVD"], mode="lines",
+                                    line=dict(width=6, color=srv["TVD"], colorscale="Viridis")))
+        log_md = well.depth
+        tvd_logged = survey.md_to_tvd(srv, log_md)
+        ok = np.isfinite(tvd_logged)
+        if ok.any():
+            e = np.interp(log_md[ok], srv["MD"], srv["EAST"])
+            n_ = np.interp(log_md[ok], srv["MD"], srv["NORTH"])
+            f3.add_trace(go.Scatter3d(x=e, y=n_, z=tvd_logged[ok], mode="lines",
+                                      line=dict(width=10, color="#c44536"), name="Logged interval"))
+        f3.update_layout(height=600, showlegend=False, margin=dict(l=0, r=0, t=0, b=0),
+                         scene=dict(zaxis=dict(autorange="reversed", title="TVD"),
+                                    xaxis_title="East", yaxis_title="North",
+                                    aspectmode="manual",
+                                    aspectratio=dict(x=1, y=1, z=1.3),
+                                    # Look from the side, across the well's azimuth.
+                                    camera=dict(eye=dict(x=2.5 * np.cos(az), y=-2.5 * np.sin(az),
+                                                         z=0.6))))
+        c1.plotly_chart(f3, use_container_width=True)
+        c2.dataframe(srv.style.format("{:.2f}"), hide_index=True, height=480,
+                     use_container_width=True)
+        if c2.button("Add TVD curve to well", type="primary"):
+            save_curve(well, "TVD", tvd_logged, well.depth_unit, "TVD by minimum curvature",
+                       "survey", {"stations": len(srv)})
