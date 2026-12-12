@@ -11,6 +11,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
+from plotly.subplots import make_subplots
 import streamlit as st
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -21,10 +22,13 @@ from petrolab import Well  # noqa: E402
 from petrolab import core as corelib  # noqa: E402
 from petrolab.modules import archie, pay, porosity, survey, vsh, water  # noqa: E402
 from petrolab.modules import flow_units as fu  # noqa: E402
+from petrolab.modules import multimineral as mm  # noqa: E402
 from petrolab.modules import permeability as perm  # noqa: E402
 from petrolab.plots import crossplot, log_plot  # noqa: E402
 
 st.set_page_config(page_title="PetroLab", layout="wide")
+if "_flash" in st.session_state:          # message from a save in the previous run
+    st.toast(st.session_state.pop("_flash"))
 
 
 # ----- well state --------------------------------------------------------------
@@ -49,7 +53,9 @@ def save_curve(well: Well, mnemonic: str, values, unit: str, descr: str, module:
                params: dict) -> None:
     well.add_curve(mnemonic, values, unit, descr, module)
     well.params[module] = params
-    st.toast(f"Saved {mnemonic} to the well")
+    # Tabs drawn earlier in this run (Logs, the curve list) still show the old
+    # well, so the end of the script reruns once and the toast shows then.
+    st.session_state["_saved"] = f"Saved {mnemonic} to the well"
 
 
 def curve_select(well: Well, label: str, kind: str, key: str, prefer: str | None = None):
@@ -143,7 +149,7 @@ top, base = st.session_state.get("zone", (None, None))
 zmask = well.interval(top, base)
 
 tabs = st.tabs(["Logs", "Shale volume", "Density porosity", "Formation water",
-                "Archie Sw", "Permeability", "Flow units", "Pay summary", "Trajectory"])
+                "Archie Sw", "Multimineral", "Permeability", "Flow units", "Pay summary", "Trajectory"])
 
 # ----- Logs ----------------------------------------------------------------------
 with tabs[0]:
@@ -394,8 +400,174 @@ with tabs[4]:
                              margin=dict(t=40))
             c2.plotly_chart(hf, use_container_width=True)
 
-# ----- Permeability ----------------------------------------------------------------
+# ----- Multimineral ----------------------------------------------------------------
+MM_KINDS = {"GR": "gr", "RHOB": "rhob", "NPHI": "nphi", "DT": "dt", "PEF": "pef", "RT": "rt"}
+MM_COLORS = {"Quartz": "#f2d16b", "Calcite": "#8fc1e3", "Dolomite": "#b08fd8",
+             "Anhydrite": "#d9d9d9", "Halite": "#f5f5f5", "Pyrite": "#c9a227",
+             "Shale": "#6b8e5a", "Illite": "#4f7f4f", "Kaolinite": "#a7c4a0",
+             "Smectite": "#89a86b", "Chlorite": "#3f6b4a", "Water": "#2a6f97",
+             "Oil": "#c44536", "Gas": "#e8a33d"}
+
 with tabs[5]:
+    st.subheader("Multimineral solver")
+    st.caption("Volumes of minerals and fluids from several logs at once: non-negative "
+               "least squares, each log weighted by its uncertainty, volumes summing to one. "
+               "Resistivity enters through (1/Rt)^(1/n), which assumes m = n.")
+    left, right = st.columns([1, 2.4])
+    with left:
+        chosen = st.multiselect("Components", list(mm.LIBRARY.index),
+                                default=["Quartz", "Shale", "Water", "Oil"], key="mm_comps")
+        st.markdown("**Logs**")
+        mapping = {}
+        for log, kind in MM_KINDS.items():
+            opts = ["(not used)"] + well.candidates(kind)
+            found = well.find(kind)
+            idx = opts.index(found) if found in opts else 0
+            pick = st.selectbox(mm.LOG_LABELS[log], opts, index=idx, key=f"mm_log_{log}")
+            if pick != "(not used)":
+                mapping[log] = pick
+        if "PEF" in mapping and "RHOB" not in mapping:
+            st.warning("PEF needs a density log; PEF is left out.")
+            mapping.pop("PEF")
+        rw_mm = float(well.params.get("water", {}).get("rw", 0.05))
+        c1, c2 = st.columns(2)
+        n_mm = c1.number_input("m = n", value=2.0, step=0.1, key="mm_n")
+        a_mm = c2.number_input("a", value=1.0, step=0.05, key="mm_a")
+        rw_mm = st.number_input("Rw (ohm.m)", value=rw_mm, step=0.005, format="%.4f",
+                                key=f"mm_rw_{rw_mm:.5f}")
+        with st.expander("Log uncertainties (1σ)"):
+            sig = {}
+            for log in mm.LOGS:
+                label = f"{log} (fraction of reading)" if log == "RT" else log
+                sig[log] = st.number_input(label, value=float(mm.SIGMA[log]),
+                                           format="%.3f", key=f"mm_sig_{log}")
+    if len(chosen) < 2:
+        right.info("Choose at least two components.")
+    elif not mapping:
+        right.info("Choose at least one log.")
+    else:
+        # Starting responses: library, with GR and shale resistivity from the well.
+        resp = mm.LIBRARY.loc[chosen].copy()
+        if "GR" in mapping:
+            ep = mm.pick_endpoints(well[mapping["GR"]][zmask],
+                                   well[mapping["RT"]][zmask] if "RT" in mapping else
+                                   np.full(zmask.sum(), np.nan))
+            clays = [c for c in chosen if mm.LIBRARY.loc[c, "R"] == mm.LIBRARY.loc[c, "R"]
+                     and mm.LIBRARY.loc[c, "Kind"] == "mineral"]
+            for c in clays:
+                resp.loc[c, "GR"] = round(ep["gr_shale"], 1)
+                if "RT" in mapping:
+                    resp.loc[c, "R"] = round(ep["rsh"], 2)
+            for c in chosen:
+                if c not in clays and mm.LIBRARY.loc[c, "Kind"] == "mineral":
+                    resp.loc[c, "GR"] = round(ep["gr_clean"], 1)
+        if "Water" in resp.index:
+            resp.loc["Water", "R"] = a_mm * rw_mm
+        with right:
+            st.markdown("**Component responses** (edit to suit the well; NPHI in the "
+                        "neutron log's own units; R blank = non-conductive)")
+            table = st.data_editor(
+                resp.reset_index(), hide_index=True, use_container_width=True,
+                disabled=["Component", "Kind"],
+                key=f"mm_tab_{'_'.join(chosen)}_{a_mm}_{rw_mm}_{'_'.join(mapping)}")
+            comps = table.set_index("Component")
+            n_eq = len(mapping) + 1
+            if n_eq < len(chosen):
+                st.warning(f"{len(chosen)} components but only {n_eq} equations "
+                           f"({len(mapping)} logs + sum to one): the answer is not unique. "
+                           "Add logs or drop components.")
+            data = {log: well[name] for log, name in mapping.items()}
+            res = mm.solve(data, comps, sig, n_mm)
+
+            vols = res.volumes
+            m_ = zmask
+            dep = well.depth[m_]
+            c1, c2, c3 = st.columns([1.3, 1.6, 0.6])
+            vt = go.Figure()
+            cum = np.zeros(m_.sum())
+            for i, comp in enumerate(vols.columns):
+                v = np.nan_to_num(vols[comp].to_numpy()[m_])
+                cum = cum + v
+                vt.add_trace(go.Scatter(x=cum.copy(), y=dep, mode="lines", name=comp,
+                                        line=dict(width=0.5, color=MM_COLORS.get(comp, "#888")),
+                                        fill="tozerox" if i == 0 else "tonextx",
+                                        fillcolor=MM_COLORS.get(comp, "#888")))
+            vt.update_xaxes(range=[0, 1], title="Bulk volume")
+            vt.update_yaxes(autorange="reversed", title=f"Depth ({well.depth_unit})")
+            vt.update_layout(height=640, plot_bgcolor="white", margin=dict(t=30),
+                             title="Volumes", legend=dict(orientation="h", y=-0.08))
+            c1.plotly_chart(vt, use_container_width=True)
+
+            logs_used = list(res.modelled.columns)
+            rec = make_subplots(rows=1, cols=len(logs_used), shared_yaxes=True,
+                                horizontal_spacing=0.02, subplot_titles=logs_used)
+            for j, log in enumerate(logs_used, start=1):
+                rec.add_trace(go.Scattergl(x=data[log][m_], y=dep, mode="lines", name="Measured",
+                                           line=dict(color="#444", width=1), showlegend=j == 1),
+                              row=1, col=j)
+                rec.add_trace(go.Scattergl(x=res.modelled[log].to_numpy()[m_], y=dep,
+                                           mode="lines", name="Modelled",
+                                           line=dict(color="#c44536", width=1),
+                                           showlegend=j == 1), row=1, col=j)
+                if log == "RT":
+                    rec.update_xaxes(type="log", row=1, col=j)
+                if log == "NPHI":
+                    rec.update_xaxes(autorange="reversed", row=1, col=j)
+            rec.update_yaxes(autorange="reversed")
+            rec.update_layout(height=640, plot_bgcolor="white", margin=dict(t=40),
+                              legend=dict(orientation="h", y=-0.08))
+            c2.plotly_chart(rec, use_container_width=True)
+            mf = go.Figure(go.Scattergl(x=res.misfit[m_], y=dep, mode="lines",
+                                        line=dict(color="#8a5a9e", width=1)))
+            mf.add_vline(x=1, line_dash="dash")
+            mf.update_yaxes(autorange="reversed", showticklabels=False)
+            mf.update_layout(height=640, plot_bgcolor="white", margin=dict(t=30),
+                             title="Misfit (σ)")
+            c3.plotly_chart(mf, use_container_width=True)
+            st.caption("Misfit is the RMS of the residuals in units of each log's σ: about 1 "
+                       "means the model explains the logs within their uncertainty; well above "
+                       "1 means a component or response is missing or wrong.")
+        with left:
+            q = st.columns(2)
+            q[0].metric("Median misfit (σ)", f"{np.nanmedian(res.misfit[zmask]):.2f}")
+            q[1].metric("Mean porosity", f"{np.nanmean(res.porosity[zmask]):.3f}")
+            if st.button("Save volumes, PHI_MM, SW_MM to well", type="primary"):
+                for comp in vols.columns:
+                    well.add_curve(f"V_{comp.upper()}", vols[comp].to_numpy(), "v/v",
+                                   f"{comp} bulk volume", "multimineral")
+                well.add_curve("SW_MM", res.sw, "v/v", "Sw from multimineral", "multimineral")
+                well.add_curve("MM_MISFIT", res.misfit, "", "Multimineral misfit (σ)",
+                               "multimineral")
+                save_curve(well, "PHI_MM", res.porosity, "v/v", "Porosity from multimineral",
+                           "multimineral",
+                           dict(components=comps.reset_index().to_dict("records"),
+                                logs=mapping, sigma=sig, n=n_mm))
+        with st.expander("Synthetic check: can these logs resolve these components?"):
+            st.caption("Logs are made from 300 random but known mixtures of the components "
+                       "above, noise at the stated σ is added, and the solver inverts them. "
+                       "A large error means the logs cannot tell those components apart.")
+            chk = mm.synthetic_check(comps, list(mapping), 300, sig, n_exp=n_mm, seed=0)
+            c1, c2 = st.columns([1, 2])
+            bar = go.Figure(go.Bar(x=chk["rms"].index, y=chk["rms"].values,
+                                   marker_color=[MM_COLORS.get(c, "#888") for c in chk["rms"].index],
+                                   marker_line=dict(color="#444", width=0.5)))
+            bar.update_layout(height=340, yaxis_title="RMS volume error", plot_bgcolor="white",
+                              margin=dict(t=30), title="Error per component")
+            c1.plotly_chart(bar, use_container_width=True)
+            sc = go.Figure()
+            for comp in chk["true"].columns:
+                sc.add_trace(go.Scattergl(x=chk["true"][comp], y=chk["recovered"][comp],
+                                          mode="markers", name=comp, marker=dict(
+                                              size=4, color=MM_COLORS.get(comp, "#888"),
+                                              line=dict(color="#444", width=0.3))))
+            sc.add_trace(go.Scatter(x=[0, 1], y=[0, 1], mode="lines", showlegend=False,
+                                    line=dict(dash="dash", color="#888")))
+            sc.update_layout(height=340, xaxis_title="True volume", yaxis_title="Recovered",
+                             plot_bgcolor="white", margin=dict(t=30), title="True against recovered")
+            c2.plotly_chart(sc, use_container_width=True)
+
+# ----- Permeability ----------------------------------------------------------------
+with tabs[6]:
     st.subheader("Permeability from logs")
     st.caption("Timur, Tixier and Coates from porosity and irreducible water saturation; "
                "for sandstones. Optionally calibrated to core.")
@@ -532,7 +704,7 @@ with tabs[5]:
                 c2.plotly_chart(bk, use_container_width=True)
 
 # ----- Flow units ------------------------------------------------------------------
-with tabs[6]:
+with tabs[7]:
     st.subheader("Flow units and rock types")
     sources = []
     if well.core is not None and len(well.core):
@@ -640,7 +812,7 @@ with tabs[6]:
                     hide_index=True, use_container_width=True, height=460)
 
 # ----- Pay summary -----------------------------------------------------------------
-with tabs[7]:
+with tabs[8]:
     st.subheader("Net reservoir and net pay")
     needed = {"VSH": "Shale volume", "SW": "Archie Sw"}
     missing = [f"{k} ({v} tab)" for k, v in needed.items() if k not in well]
@@ -676,7 +848,7 @@ with tabs[7]:
         right.plotly_chart(log_plot(well, top=top, base=base, height=650), use_container_width=True)
 
 # ----- Trajectory -------------------------------------------------------------------
-with tabs[8]:
+with tabs[9]:
     st.subheader("Well trajectory (minimum curvature)")
     up = st.file_uploader("Survey CSV with MD, INC, AZI columns", type=["csv"], key="srv_up")
     if up is not None:
@@ -718,3 +890,8 @@ with tabs[8]:
         if c2.button("Add TVD curve to well", type="primary"):
             save_curve(well, "TVD", tvd_logged, well.depth_unit, "TVD by minimum curvature",
                        "survey", {"stations": len(srv)})
+
+# ----- after a save: rerun so every tab and the sidebar show the new curves ---------
+if "_saved" in st.session_state:
+    st.session_state["_flash"] = st.session_state.pop("_saved")
+    st.rerun()

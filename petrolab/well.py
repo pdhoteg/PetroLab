@@ -26,9 +26,9 @@ ALIASES: dict[str, list[str]] = {
     "rxo": ["RXO", "MSFL", "RXOZ", "SFL"],
     "cali": ["CALI", "CAL", "HCAL", "C1"],
     "sp": ["SP", "SPBR"],
-    "vsh": ["VSH", "VCL", "VSHALE"],
-    "phi": ["PHIE", "PHIT", "PHID", "PHI", "POR"],
-    "sw": ["SW", "SWT", "SWE"],
+    "vsh": ["VSH", "VCL", "VSHALE", "V_SHALE"],
+    "phi": ["PHIE", "PHIT", "PHID", "PHI", "POR", "PHI_MM"],
+    "sw": ["SW", "SWT", "SWE", "SW_MM"],
 }
 
 

@@ -1,6 +1,7 @@
 """Calculation modules. Each takes plain arrays and returns arrays or dicts,
 so it can be used with or without a Well."""
-from . import archie, flow_units, pay, permeability, porosity, survey, vsh, water
+from . import (archie, flow_units, multimineral, pay, permeability, porosity, survey,
+               vsh, water)
 
-__all__ = ["archie", "flow_units", "pay", "permeability", "porosity", "survey", "vsh",
+__all__ = ["archie", "flow_units", "multimineral", "pay", "permeability", "porosity", "survey", "vsh",
            "water"]

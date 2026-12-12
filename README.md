@@ -19,6 +19,7 @@ covered by tests.
 | Archie Sw | Sw, Pickett plot, tornado and Monte Carlo sensitivity | `SW`, `BVW` |
 | Permeability | Timur, Tixier, Coates; Swi from the Sw curve or a Buckles number; core calibration (multiplier or power law) | `PERM`, `SWI` |
 | Flow units | Winland R35 and pore-throat classes, RQI/FZI, Lorenz plot and coefficient, stratigraphic flow profile, flow units with storage and flow capacity | `R35`, `FZI`, `FLOW_UNIT` |
+| Multimineral | Weighted non-negative least squares of GR, RHOB, NPHI, DT, PEF (as U) and resistivity against an editable mineral and fluid library, volumes summing to one; modelled-vs-measured logs, misfit, and a synthetic check of which components the logs can resolve | `V_<COMPONENT>`, `PHI_MM`, `SW_MM`, `MM_MISFIT` |
 | Pay summary | Vsh, φ and Sw cutoffs; net reservoir, net pay, HC pore thickness | `RES_FLAG`, `PAY_FLAG` |
 | Trajectory | Minimum-curvature survey; 3D path; TVD at log depths | `TVD` |
 
@@ -64,11 +65,10 @@ pytest
 
 ## Roadmap
 
-1. Multimineral least-squares solver
-2. MICP: Thomeer/GEV fitting, saturation–height, Purcell/Burdine kr
-3. TOC (Passey ΔlogR) and brittleness
-4. GR motifs and depositional environment
-5. Synthetic seismogram and AVO (Zoeppritz, Aki–Richards, Shuey)
-6. Pore pressure and fracture gradient (Eaton, Bowers)
-7. NMR T2 simulation
-8. Synthetic wells from SedArch3D volumes
+1. MICP: Thomeer/GEV fitting, saturation–height, Purcell/Burdine kr
+2. TOC (Passey ΔlogR) and brittleness
+3. GR motifs and depositional environment
+4. Synthetic seismogram and AVO (Zoeppritz, Aki–Richards, Shuey)
+5. Pore pressure and fracture gradient (Eaton, Bowers)
+6. NMR T2 simulation
+7. Synthetic wells from SedArch3D volumes
